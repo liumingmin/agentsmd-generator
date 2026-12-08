@@ -16,7 +16,7 @@ def citation(root, document, ref):
     return f"[{ref['path']}:{anchor}]({quote(target, safe='/')}#{anchor})"
 
 
-def validate_citations(root, document, statement, refs, document_text=None):
+def validate_citations(root, document, statement, refs, document_text=None, *, confirmed=False):
     from verify import REF_PAT, local_link_target
     import markdownlinks
     from scanpolicy import SOURCE_EXTS
@@ -24,6 +24,10 @@ def validate_citations(root, document, statement, refs, document_text=None):
     links, text = markdownlinks.analyze(statement, markdownlinks.references(document_text) if document_text is not None else None)
     expected = {(r['path'], r['line'], r.get('end_line', r['line'])) for r in refs}
     actual, errors, linked_labels = set(), [], set()
+    if confirmed:
+        from completeness import has_explanation, narrative_text
+        if not has_explanation(narrative_text(links, text)):
+            errors.append('confirmed claim needs a visible explanation in addition to source citations')
     evidence_paths = {r['path'] for r in refs}
     for link in links:
         label, target = link.label, link.target

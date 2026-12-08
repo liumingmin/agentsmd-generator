@@ -98,6 +98,7 @@ python3 <skill_dir>/scripts/modules.py check --root <项目根> --require-review
 
 - 地图 delivery.mode 为 complete，scope_confirmed 为 true；后者是助手已核对模块边界的记录，不是要求用户额外批准。
 - 每个归属文件恰好出现在 reviewed_files，或出现在 exclusions（对象含 path / reason）；入口与核心实现必须实际阅读，不能排除。
+- 逐个核对 `review.entrypoint` 的文件。在主要能力的主结论或 covered 方面，用 `entrypoint`、`implementation`、`callee`、`interface` 或 `test` 角色的已确认源码证据建立关联。仅有 `caller` 或 `configuration` 引用时，完整检查会报告仍需交代该入口。多个入口可对应同一能力。若某入口仅辅助装配或转发，可在 review 下记录 `"supporting_entrypoints": {"src/bootstrap.py": "只把请求转发给已说明的订单处理器"}`。该字段可省略；键须为已登记入口，值须说明具体职责。
 - 每项主要能力有唯一 id、title、status=reviewed、主要 claims，并交代 input / success / failure / configuration 四方面。
 - covered 方面引用匹配的已确认 claim；not_applicable 填写原因；pending/unknown 不能作为完整交付。可执行能力至少有 covered 的成功结果。
 
@@ -115,7 +116,7 @@ python3 <skill_dir>/scripts/modules.py check --root <项目根> --require-review
 }
 ```
 
-每条对应 claim 登记相同 module / capability（如 save）及单一 aspect。用不同结论解释校验、成功结果和错误分支，不能用一条成功说明同时填充失败方面。configuration 方面的 confirmed claim 使用 configuration kind，分别提供来源与读取实现的证据。纯接口/测试模块仍能使用 interface/test，不强制虚构运行流程。
+每条 confirmed claim 在自己的区块内写清已确认的事实并附可见证据。可用正文或有说明的表格数据行。每条对应 claim 登记相同 module / capability（如 save）及单一 aspect。用不同结论解释校验、成功结果和错误分支，不能用一条成功说明同时填充失败方面。configuration 方面的 confirmed claim 使用 configuration kind，分别提供来源与读取实现的证据。纯接口/测试模块仍能使用 interface/test，不强制虚构运行流程。
 
 `verify.py --require-reviewed` 等同于 `--delivery complete`；省略模式时沿用地图的 delivery.mode，没有地图/声明时才按 draft 检查。地图声明 complete 时不会被较弱的 CLI 参数降级；显式模式与地图不符会报错。用户要求的抽样交付使用 --delivery sampled，中间草稿在地图如实记录 draft。旧地图无需自动迁移，可继续检查归属/引用，但完整交付前必须补齐上述字段。能力清单及阅读记录是审阅者声明，机器不能证明不存在尚未登记的业务功能。
 
@@ -249,7 +250,7 @@ python3 <skill_dir>/scripts/draft.py --root <项目根> --recover
 
 自动初始化的语义章节使用 `agentsmd:placeholder` / `agentsmd:endplaceholder`，新增待核实 claim 带 `agentsmd:draft-claim`。完整交付检查全部声明的文档，包括无直接源码的根/父概览；已确认的 claim 也不能保留这些标记。旧版“根据关键实现补充流程”等固定自动提示同样拦截；围栏、缩进及行内代码中的示例不参与此检查。实际未确认的外部行为可以作为有原因的 unknown 记录保留，不禁止一般“待核实”文字。应完成说明后替换整个占位区块，不能仅删标记来宣称已完成。
 
-完整检查同时要求必要说明存在。根文档需要 purpose、architecture、commands；模块文档需要 responsibility、behavior、collaboration、tests。空标题、纯链接（包括图片及完整/折叠/快捷引用式链接和定义）、生成导航/统计、代码示例及单独 TODO 不算说明；表格中具体解释行为的数据行可以作为正文，表头、分隔符、纯链接/数字计数行和占位行不算说明；明确说明不适用及原因可以通过。支持常见中英文标题，例如“项目定位”/Overview、“架构与数据流”/Architecture、“构建/运行/测试”/Getting started、“职责与目录”/Responsibilities、“主要功能”/Features、“依赖与协作”/Dependencies、“测试与验证”/Testing，子章节正文可以补充父章节。自定义标题或合并章节可在对应正文前放置一个或多个 `<!-- agentsmd:section architecture -->` 等标记；使用上列七个用途 ID。标记在代码区域外，与正文同属一个章节，生成器会识别并保留；行内代码中的标记示例不能声明章节用途。引用定义按整篇文档解析，即使位于章节外也不会计入说明正文。草稿/传统文档缺失说明时给出警告。此检查验证结构和非空正文，不评判语义是否正确或涵盖全部实现。
+完整检查同时要求必要说明存在。根文档需要 purpose、architecture、commands；模块文档需要 responsibility、behavior、collaboration、tests。空标题、纯链接（包括图片及完整/折叠/快捷引用式链接和定义）、生成导航/统计、代码示例及单独 TODO 不算说明；表格中具体解释行为的数据行可以作为正文，表头、分隔符、纯链接/数字计数行和占位行不算说明；明确说明不适用及原因可以通过。完整交付逐项核对模块的能力 ID。功能清单可用能力 ID 或标题配行为说明，或在清单中直接放入其已确认结论。沿用已有地图时也可通过同文档章节链接指向含该能力 confirmed claim 和具体说明的小节，例如 `[取消订单](#取消订单)` 对应“取消订单”标题。支持常见中英文标题，例如“项目定位”/Overview、“架构与数据流”/Architecture、“构建/运行/测试”/Getting started、“职责与目录”/Responsibilities、“主要功能”/Features、“依赖与协作”/Dependencies、“测试与验证”/Testing，子章节正文可以补充父章节。自定义标题或合并章节可在对应正文前放置一个或多个 `<!-- agentsmd:section architecture -->` 等标记；使用上列七个用途 ID。标记在代码区域外，与正文同属一个章节，生成器会识别并保留；行内代码中的标记示例不能声明章节用途。引用定义按整篇文档解析，即使位于章节外也不会计入说明正文。草稿/传统文档缺失说明时给出警告。此检查验证结构和非空正文，不评判语义是否正确或涵盖全部实现。
 
 证据草稿仍单独保存，不覆盖正式 ledger，不自动 capture 或升级确认状态。阅读实现后重写待核实内容，再 capture 并校验；自动框架本身不是完整交付。
 

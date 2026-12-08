@@ -264,11 +264,12 @@ def run_checks(args):
     errors.extend(f'missing module document: {md}' for md in missing_docs)
     try:
         if mapping is not None:
+            import evidence
             import modules
-            errs, warns = modules.check(root, mapping, all_reports, require_reviewed=args.require_reviewed)
+            errs, warns = modules.check(root, mapping, all_reports, require_reviewed=args.require_reviewed,
+                                        confirmed_ids=evidence.confirmed_ids(ledger) if ledger is not None else None)
             errors.extend(errs); warnings.extend(warns)
             if evidence_path.exists():
-                import evidence
                 errs, warns = evidence.check(root, ledger, mapping, all_reports, args.require_reviewed)
                 errors.extend(errs); warnings.extend(warns)
             elif args.require_reviewed:

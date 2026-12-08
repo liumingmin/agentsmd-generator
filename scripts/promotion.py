@@ -42,7 +42,7 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
             raise ValueError(f'{path}: source index stale; reanalyze before promotion')
     # Check captured prose/citations/live source before changing any link or hash.
     complete = delivery == 'complete'
-    errors, _ = modules.check(root, mapping, reports, require_reviewed=complete)
+    errors, _ = modules.check(root, mapping, reports, require_reviewed=complete, confirmed_ids=evidence.confirmed_ids(ledger))
     errs, _ = evidence.check(root, ledger, mapping, reports, require_modules=complete)
     errors.extend(errs)
     if complete:
@@ -78,7 +78,8 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
     for claim in captured['claims']:
         final = source_to_final[claim['document']]
         statement = parsed[final][claim['id']]
-        require(validate_citations(root, final, statement, claim['evidence'], writes[final].decode('utf-8')))
+        require(validate_citations(root, final, statement, claim['evidence'], writes[final].decode('utf-8'),
+                                   confirmed=claim['status'] == 'confirmed'))
         claim['document'], claim['statement'], claim['statement_hash'] = final, statement, digest(statement)
         # Source/snippet/symbol hashes, claim status and review/test records stay intact.
     # Verify the relocated documents before writing. Links to planned guides are

@@ -74,7 +74,7 @@ def linked_documents(root, document):
     return result
 
 
-def check(root, mapping, reports, documents=True, require_reviewed=False):
+def check(root, mapping, reports, documents=True, require_reviewed=False, confirmed_ids=None):
     from schemas import mapping_errors
     errors, warnings = mapping_errors(mapping), []
     if errors: return errors, warnings
@@ -129,6 +129,8 @@ def check(root, mapping, reports, documents=True, require_reviewed=False):
         if module.get('needs_manual_split'):
             warnings.append(f'{mid}: exceeds budget without directory split; group by verified responsibility')
         review = module.get('review', {})
+        for path in sorted(set(review.get('supporting_entrypoints', {})) - set(review.get('entrypoint', []))):
+            errors.append(f'{mid}: supporting_entrypoints path is not a registered entrypoint: {path}')
         missing = []
         scope = review.get('scope', 'unreviewed')
         if scope not in ('unreviewed', 'sampled', 'complete'):
@@ -194,7 +196,8 @@ def check(root, mapping, reports, documents=True, require_reviewed=False):
                     from completeness import unfinished, section_errors
                     content = safe_path(root, module['document']).read_text(encoding='utf-8')
                     errors.extend(f'{mid}: {message}' for message in unfinished(content))
-                    errors.extend(f'{mid}: {message}' for message in section_errors(content, mid == root_id))
+                    errors.extend(f'{mid}: {message}' for message in section_errors(
+                        content, mid == root_id, confirmed_ids, review.get('capabilities', [])))
                     # A prior sampled navigation block is generated status, not
                     # authored behavior. Updating JSON alone must not conceal it.
                     from markdownlinks import active_mask

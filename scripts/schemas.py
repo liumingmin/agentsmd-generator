@@ -219,6 +219,11 @@ def mapping_errors(mapping):
         v.field(review, 'scope', rp, v.string)
         v.field(review, 'recorded_at', rp, v.string)
         for name in ('entrypoint', 'implementation', 'reviewed_files'): v.field(review, name, rp, v.paths)
+        if 'supporting_entrypoints' in review and v.obj(review['supporting_entrypoints'], rp + '.supporting_entrypoints'):
+            for entry, reason in review['supporting_entrypoints'].items():
+                field = f'{rp}.supporting_entrypoints[{entry!r}]'
+                v.relative(entry, field)
+                v.string(reason, field)
         v.field(review, 'source_hashes', rp, v.hashes)
         if 'exclusions' in review and v.array(review['exclusions'], rp + '.exclusions'):
             for j, item in enumerate(review['exclusions']):

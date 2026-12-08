@@ -29,7 +29,7 @@ def escaped(text, i):
     return bool(count % 2)
 
 
-def active_mask(text, keep_comments=False):
+def active_mask(text, keep_comments=False, inline_names=()):
     output = list(text)
     masked, offset, fence = ''.join(output), 0, None
     for line in masked.splitlines(keepends=True):
@@ -54,7 +54,11 @@ def active_mask(text, keep_comments=False):
             if closing < 0: break
             stop = closing + len(run)
             if (closing == 0 or masked[closing - 1] != '`') and (stop == len(masked) or masked[stop] != '`'):
-                blank(output, i, stop); i = stop; break
+                blank(output, i, stop)
+                # A formatted capability name is a label; other code remains an example.
+                if inline_names and masked[end:closing].strip().casefold() in inline_names:
+                    output[end:closing] = masked[end:closing]
+                i = stop; break
             search = stop
         if closing < 0: i = end
     masked = ''.join(output)
@@ -122,8 +126,8 @@ def title_end(text, i, limit):
     return None
 
 
-def definition_data(text):
-    active, definitions, definition_spans = active_mask(text), {}, []
+def definition_data(text, *, inline_names=()):
+    active, definitions, definition_spans = active_mask(text, inline_names=inline_names), {}, []
     # Definitions are block syntax, parsed before uses; first definition wins.
     for match in re.finditer(r'(?m)^ {0,3}\[', active):
         start = match.end() - 1

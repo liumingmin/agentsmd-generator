@@ -11,6 +11,12 @@ from citations import validate_citations
 BLOCK = re.compile(r'<!--\s*agentsmd:claim\s+([A-Za-z0-9_.:-]+)\s*-->(.*?)<!--\s*agentsmd:endclaim\s*-->', re.S)
 ROLES = {'entrypoint', 'implementation', 'caller', 'callee', 'configuration', 'interface', 'test'}
 KINDS = {'behavior', 'flow', 'configuration', 'interface', 'test'}
+# Caller and configuration references establish context, not the behavior of the entrypoint.
+ENTRYPOINT_ROLES = {'entrypoint', 'implementation', 'callee', 'interface', 'test'}
+
+
+def confirmed_ids(ledger):
+    return {claim['id'] for claim in ledger['claims'] if claim['status'] == 'confirmed'}
 
 
 def blocks(root, document):
@@ -111,7 +117,8 @@ def check(root, ledger, mapping, reports, require_modules=False):
                 from completeness import unfinished
                 errors.extend(f'{cid}: {message}' for message in unfinished(statement))
             if statement:
-                errors.extend(f'{cid}: {error}' for error in validate_citations(root, document, statement, claim.get('evidence', []), documents[document]))
+                errors.extend(f'{cid}: {error}' for error in validate_citations(
+                    root, document, statement, claim.get('evidence', []), documents[document], confirmed=status == 'confirmed'))
             if not statement or claim.get('statement') != statement or claim.get('statement_hash') != digest(statement):
                 errors.append(f'{cid}: missing or changed Markdown claim; review then recapture')
             if status == 'inferred' and statement and not re.search(r'推断|推测|inferred', statement, re.I):
@@ -158,6 +165,7 @@ def check(root, ledger, mapping, reports, require_modules=False):
             from modules import check_capabilities
             if module.get('files'):
                 errors.extend(check_capabilities(module['id'], review.get('capabilities', [])))
+            linked_paths = set()
             for capability in review.get('capabilities', []):
                 cap_id = capability['id']
                 primary = capability.get('claims', [])
@@ -176,8 +184,13 @@ def check(root, ledger, mapping, reports, require_modules=False):
                     claim = by_claim.get(claim_id, {})
                     if claim.get('module') != module['id'] or claim.get('capability') != cap_id or claim.get('status') != 'confirmed':
                         errors.append(f'{module["id"]}/{cap_id}: missing/unconfirmed capability claim {claim_id}')
+                    else:
+                        linked_paths.update(ref['path'] for ref in claim['evidence'] if ref['role'] in ENTRYPOINT_ROLES)
                     if claim.get('aspect') == 'configuration' and claim.get('kind') != 'configuration':
                         errors.append(f'{claim_id}: configuration aspect needs configuration source and implementation evidence')
+            supporting = review.get('supporting_entrypoints', {})
+            for path in sorted(set(review.get('entrypoint', [])) - linked_paths - supporting.keys()):
+                errors.append(f'{module["id"]}: entrypoint {path} needs confirmed capability evidence or a supporting_entrypoints reason')
         document = module['document']
         try:
             for cid in document_blocks(document):
