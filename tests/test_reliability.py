@@ -27,12 +27,12 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class Reliability(unittest.TestCase):
-    def fixture(self):
+    def fixture(self, *, strict=False):
         case = test_quality.Quality()
         case.setUp()
         self.addCleanup(case.doCleanups)
         reports, mapping, module, ledger = case.fixture()
-        case.complete(mapping, module)
+        case.complete(mapping, module, strict=strict)
         return case, reports, mapping, module, ledger
 
     def save(self, case, reports, mapping, ledger):
@@ -94,7 +94,7 @@ class Reliability(unittest.TestCase):
         self.assertTrue(any(d['code'] == 'document.incomplete' for d in json.loads(result.stdout)['diagnostics']))
 
     def test_custom_nested_and_english_sections_can_pass_without_fixed_titles(self):
-        case, reports, mapping, module, ledger = self.fixture()
+        case, reports, mapping, module, ledger = self.fixture(strict=True)
         (case.root / 'AGENTS.md').write_text(f'[src]({module["document"]})\n' +
             '## 使用场景\n<!-- agentsmd:section purpose -->\n面向本地计算调用者。\n' +
             '## 内部设计\n<!-- agentsmd:section architecture -->\n### 参数流\n校验参数后返回计算结果。\n' +

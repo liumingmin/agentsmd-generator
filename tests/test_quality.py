@@ -25,6 +25,11 @@ import snapshots
 TYPESCRIPT = os.environ.get('AGENTSMD_TYPESCRIPT')
 
 
+FEATURE_DESCRIPTION = '对合法输入计算结果，负值触发异常。'
+FEATURE_TABLE = ('| 能力 ID | 功能名称 | 行为说明 | 源码证据 |\n| --- | --- | --- | --- |\n'
+                 '| `run` | Run | ' + FEATURE_DESCRIPTION + ' | [src/service.py:L1-L3](../../src/service.py#L1-L3) |')
+
+
 class Quality(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -57,7 +62,7 @@ class Quality(unittest.TestCase):
             'aspect': 'success', 'evidence': [ref]}]}, reports)
         return reports, mapping, module, ledger
 
-    def complete(self, mapping, module):
+    def complete(self, mapping, module, *, strict=False):
         mapping['delivery'] = {'mode': 'complete', 'scope_confirmed': True}
         module['review'].update(scope='complete', reviewed_files=list(module['files']),
             entrypoint=list(module['files']), implementation=list(module['files']),
@@ -72,6 +77,12 @@ class Quality(unittest.TestCase):
             stream.write('\n## 项目定位\n用于演示参数计算的独立样例。\n## 架构与数据流\n入口检查参数后返回计算结果。\n## 构建/运行/测试\n无需构建或服务；本样例测试未运行。\n')
         with (self.root / module['document']).open('a') as stream:
             stream.write('\n## 职责与目录\nsrc/service.py 负责参数检查和结果计算。\n## 主要功能\nrun 对合法输入计算结果，负值触发异常。\n## 依赖与协作\n不调用外部服务，使用 Python 内置算术。\n## 测试与验证\n本次未运行目标测试，仅核对源码。\n')
+
+        if strict:
+            mapping['guide_format'] = 'strict-v1'
+            doc = self.root / module['document']
+            doc.write_text(doc.read_text().replace('run 对合法输入计算结果，负值触发异常。',
+                                                   FEATURE_TABLE.replace('../../src/', 'src/')))
 
     def test_visible_citations_must_match_ledger_paths_and_ranges(self):
         reports, mapping, module, ledger = self.fixture()
@@ -158,9 +169,14 @@ class Quality(unittest.TestCase):
         for claim in claims:
             body = evidence.blocks(self.root, claim['document'])[claim['id']]
             self.assertEqual(citations.validate_citations(self.root, claim['document'], body, claim['evidence']), [])
-        # Final writing is guarded by the module-boundary review, not an extra approval flow.
-        with self.assertRaises(ValueError): draft.generate(self.root, mapping, reports, write=True)
+        # Navigation-only maintenance also requires an existing strict table.
+        with self.assertRaisesRegex(ValueError, 'confirm module boundaries'):
+            draft.generate(self.root, mapping, reports, write=True)
         mapping['delivery']['scope_confirmed'] = True
+        with self.assertRaisesRegex(ValueError, 'requires a preview'):
+            draft.generate(self.root, mapping, reports, write=True)
+        self.assertEqual((self.root / module['document']).read_text(), original)
+        self.complete(mapping, module, strict=True)
         draft.generate(self.root, mapping, reports, write=True)
         self.assertTrue((self.root / module['document']).read_text().startswith(original.rstrip()))
         text = (self.root / module['document']).read_text().replace('run 对合法输入返回输入加一。', '人工维护的描述。')

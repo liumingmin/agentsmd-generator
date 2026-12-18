@@ -2,10 +2,12 @@
 import copy
 from pathlib import Path
 from artifacts import file_map, safe_path, report_items
-from citations import validate_citations
+from citations import validate_visible_citations
 from draft import relocate_links
+from feature_entries import document_prose
 from guidepaths import contained_path, preview_directory, validate_targets
 from guidewrites import apply, check_pending, json_bytes
+from markdownlinks import normalize_newlines
 import evidence
 import modules
 from scanpolicy import current_selection, digest
@@ -42,7 +44,8 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
             raise ValueError(f'{path}: source index stale; reanalyze before promotion')
     # Check captured prose/citations/live source before changing any link or hash.
     complete = delivery == 'complete'
-    errors, _ = modules.check(root, mapping, reports, require_reviewed=complete, confirmed_ids=evidence.confirmed_ids(ledger))
+    confirmed_ids = evidence.confirmed_ids(ledger)
+    errors, _ = modules.check(root, mapping, reports, require_reviewed=complete, confirmed_ids=confirmed_ids, ledger=ledger)
     errs, _ = evidence.check(root, ledger, mapping, reports, require_modules=complete)
     errors.extend(errs)
     if complete:
@@ -51,9 +54,8 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
     require(errors)
     from verify import validate
     named_reports = report_items(root, reports)
-    root_document = next(m['document'] for m in mapping['modules'] if m['id'] == mapping['root_module'])
-    errs, _, _ = validate(root, named_reports, list(source_bytes), root_document,
-                          {path: raw.decode('utf-8') for path, raw in source_bytes.items()})
+    errs, _, _ = validate(root, named_reports, list(source_bytes), check_sections=False,
+                          texts={path: normalize_newlines(raw.decode('utf-8')) for path, raw in source_bytes.items()})
     errors.extend(errs)
     require(errors)
     source_to_final = {m['document']: m['final_document'] for m in mapping['modules']}
@@ -62,31 +64,43 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
     baseline.update({'.agentsmd/' + name: hashed for name, hashed in mapping['preview']['artifact_hashes'].items()
                      if name in ('modules.json', 'evidence.json')})
     dependencies = dict(inputs or {})
-    writes, parsed = {}, {}
+    writes, final_texts, parsed, views = {}, {}, {}, {}
+    names = evidence.capability_names(output)
+    final_claims = {c['id']: dict(c, document=source_to_final[c['document']]) for c in captured['claims']}
     for module in output['modules']:
         source, final = module['document'], module['final_document']
         source_path = safe_path(root, source)
         original = source_bytes[source]
         if source_path.read_bytes() != original: raise ValueError(f'preview input changed: {source}; rerun promotion')
         dependencies[source_path] = original
-        text = relocate_links(root, original.decode('utf-8'), source, final, source_to_final)
-        writes[final] = text.encode('utf-8')
-        parsed[final] = evidence.parse_blocks(text, final)
+        # Keep the author's line endings on disk. Validate the same logical
+        # text that capture and verify will read after publication.
+        relocated = relocate_links(root, original.decode('utf-8'), source, final, source_to_final)
+        writes[final] = relocated.encode('utf-8')
+        text = final_texts[final] = normalize_newlines(relocated)
         module['document'] = final
+        partial = not complete and module.get('review', {}).get('scope') != 'complete'
+        require(modules.document_sections(module, output['root_module'], text, confirmed_ids,
+                                          root=root, strict=True, claims=final_claims, partial=partial))
+        view = document_prose(text, names.get(module['id']))
+        parsed[final] = evidence.parse_blocks(text, final, markers=view.active)
+        views[final] = evidence.claim_sections(view)
         del module['final_document'], module['final_document_hash']
     del output['preview']
     for claim in captured['claims']:
         final = source_to_final[claim['document']]
         statement = parsed[final][claim['id']]
-        require(validate_citations(root, final, statement, claim['evidence'], writes[final].decode('utf-8'),
-                                   confirmed=claim['status'] == 'confirmed'))
+        section = views[final][claim['id']]
+        require(validate_visible_citations(root, final, section.links, section.prose, claim['evidence'],
+                                           confirmed=claim['status'] == 'confirmed',
+                                           names=names.get(claim['module']), tables=section.tables,
+                                           declarations=section.declarations,
+                                           expected_capability=claim.get('capability')))
         claim['document'], claim['statement'], claim['statement_hash'] = final, statement, digest(statement)
         # Source/snippet/symbol hashes, claim status and review/test records stay intact.
     # Verify the relocated documents before writing. Links to planned guides are
     # checked against this batch, so new final targets need not exist yet.
-    final_texts = {path: raw.decode('utf-8') for path, raw in writes.items()}
-    final_root = source_to_final[root_document]
-    errors, _, _ = validate(root, named_reports, list(final_texts), final_root, final_texts)
+    errors, _, _ = validate(root, named_reports, list(final_texts), texts=final_texts, check_sections=False)
     require(errors)
     writes['.agentsmd/modules.json'] = json_bytes(output)
     writes['.agentsmd/evidence.json'] = json_bytes(captured)

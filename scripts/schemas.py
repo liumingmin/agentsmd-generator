@@ -6,6 +6,8 @@ module/evidence checkers; unknown extension fields remain forward compatible.
 import re
 from pathlib import PurePosixPath
 
+CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.:-]+')
+
 
 class SchemaError(ValueError):
     def __init__(self, errors):
@@ -192,6 +194,10 @@ def mapping_errors(mapping):
     for name in ('schema_version', 'source_count'): v.field(mapping, name, '$', v.integer)
     for name in ('scope', 'delivery', 'budgets'): v.field(mapping, name, '$', v.obj)
     scope_fields(v, mapping.get('scope'), '$.scope')
+    if 'guide_format' in mapping:
+        from strict_features import FORMAT
+        if mapping['guide_format'] != FORMAT:
+            v.error('$.guide_format', f'unsupported guide format, expected {FORMAT}')
     if 'preview' in mapping and v.obj(mapping['preview'], '$.preview'):
         preview = mapping['preview']
         v.field(preview, 'directory', '$.preview', v.relative, True)
@@ -232,7 +238,14 @@ def mapping_errors(mapping):
                 v.field(item, 'path', ep, v.relative, True)
                 v.field(item, 'reason', ep, lambda a, p: v.string(a, p, True), True)
         if 'capabilities' in review and v.array(review['capabilities'], rp + '.capabilities'):
-            for j, item in enumerate(review['capabilities']): capability(v, item, rp + f'.capabilities[{j}]')
+            seen = set()
+            for j, item in enumerate(review['capabilities']):
+                cp = rp + f'.capabilities[{j}]'
+                capability(v, item, cp)
+                if isinstance(item, dict) and isinstance(cid := item.get('id'), str) and cid.strip():
+                    if not CAPABILITY_ID.fullmatch(cid) or cid in seen:
+                        v.error(cp + '.id', f'capability IDs must be valid and unique within a module: {cid!r}')
+                    seen.add(cid)
         if 'test' in review and v.obj(review['test'], rp + '.test'):
             test, tp = review['test'], rp + '.test'
             v.field(test, 'status', tp, v.string)

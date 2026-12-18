@@ -60,7 +60,7 @@ class DeliveryConsistency(unittest.TestCase):
 
     def test_relocated_new_guide_targets_are_validated_against_the_publication_batch(self):
         helper = self.helper(); case = helper.case()
-        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module)
+        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module, strict=True)
         destination = 'docs/new/AGENTS.service.md'
         old = module['document']
         authored = (case.root / old).read_text()
@@ -100,9 +100,20 @@ class DeliveryConsistency(unittest.TestCase):
         doc = case.root / module['document']
         table = ('## 功能点清单\n\n| 功能 | 输入/触发 | 核心行为与输出 | 关键实现 |\n'
                  '| --- | --- | --- | --- |\n'
-                 '| 计算 | 调用 run(value) | 检查参数后返回计算值，负数触发异常。 | [源码](../../src/service.py#L1-L3) |\n\n')
+                 '| 计算 | 调用 run(value) | 检查参数后返回计算值，负数触发异常。 | [src/service.py:L1-L3](../../src/service.py#L1-L3) |\n\n')
         doc.write_text(re.sub(r'## 主要功能\n.*?(?=## 依赖与协作)', lambda _: table, doc.read_text(), flags=re.S))
         self.assertEqual(completeness.section_errors(doc.read_text()), [])
+        # Only the input column mentions run. The feature cell must name the
+        # registered capability (its fixture title is "Run", not "计算").
+        with self.assertRaisesRegex(ValueError, 'for capability run'):
+            promotion.promote(case.root, preview, captured, reports)
+        doc.write_text(doc.read_text().replace('| 计算 |', '| 计算（`run`） |'))
+        self.assertEqual(completeness.section_errors(doc.read_text(), capabilities=module['review']['capabilities']), [])
+        with self.assertRaisesRegex(ValueError, 'strict-v1'):
+            promotion.promote(case.root, preview, captured, reports)
+        doc.write_text(doc.read_text().replace('| 功能 | 输入/触发 | 核心行为与输出 | 关键实现 |',
+                                               '| 能力 ID | 功能名称 | 行为说明 | 源码证据 |')
+                       .replace('| 计算（`run`） | 调用 run(value) |', '| run | 计算 |'))
         promotion.promote(case.root, preview, captured, reports)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict', '--json').returncode, 0)
         for body in ('| 功能 | 行为 |\n| --- | --- |\n',

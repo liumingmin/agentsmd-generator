@@ -8,6 +8,7 @@ import re
 from urllib.parse import quote, unquote, urlsplit
 from artifacts import load_reports, file_map, read_json, write_json, safe_path, ledger_path as paired_ledger
 from citations import citation
+from markdownlinks import normalize_newlines, parse_document
 from modules import ASPECTS
 from guidepaths import validate_targets, preview_directory, contained_path, guide_path
 from schemas import mapping_errors, ledger_errors, require
@@ -20,13 +21,14 @@ ASPECT_TITLES = {'input': '输入与校验', 'success': '成功结果与副作�
 
 def replace_managed(text, name, content):
     start, end = f'<!-- agentsmd:{name} -->', f'<!-- agentsmd:end{name} -->'
-    if text.count(start) != text.count(end) or text.count(start) > 1:
-        raise ValueError(f'unbalanced/duplicate managed {name} block')
-    block = start + '\n' + content.strip() + '\n' + end
-    if start not in text:
-        return text.rstrip() + '\n\n' + block + '\n'
-    pattern = re.escape(start) + r'.*?' + re.escape(end)
-    return re.sub(pattern, lambda _: block, text, flags=re.S)
+    span = parse_document(text).managed_span(name)
+    newline = re.search(r'\r\n?|\n', text)
+    eol = newline[0] if newline else '\n'
+    block = (start + '\n' + content.strip() + '\n' + end).replace('\n', eol)
+    if span is None:
+        gap = '' if not text or text.endswith(eol * 2) else eol if text.endswith(eol) else eol * 2
+        return text + gap + block + eol
+    return text[:span[0]] + block + text[span[1]:]
 
 
 def relocate_links(root, text, source_doc, destination_doc, documents=None):
@@ -68,9 +70,12 @@ def generate(root, mapping, reports, ledger=None, write=False, out_dir=None, new
     if not write: preview_directory(root, out_dir)
     if write and mapping.get('delivery', {}).get('scope_confirmed') is not True:
         raise ValueError('confirm module boundaries before writing final guide paths')
+    from strict_features import FORMAT, needs_features
+    from feature_migration import upgrade
     output = copy.deepcopy(mapping)
     original_docs = {m['id']: m['document'] for m in mapping['modules']}
     if not write:
+        output['guide_format'] = FORMAT
         if 'preview' not in output:
             output['preview'] = {'directory': out_dir, 'artifact_hashes': {}}
             for name in ('modules.json', 'evidence.json'):
@@ -89,9 +94,10 @@ def generate(root, mapping, reports, ledger=None, write=False, out_dir=None, new
     elif 'preview' in output or any(Path(m['document']).parts[0] == '.agentsmd' for m in output['modules']):
         raise ValueError('preview map requires --promote; --write does not finalize preview paths')
     validate_targets(root, [m['document'] for m in output['modules']])
-    destination = root / '.agentsmd' if write else preview_directory(root, out_dir)
-    for name in ('modules.draft.json', 'evidence.draft.json'):
-        contained_path(root, (destination / name).relative_to(root).as_posix())
+    if not write:
+        destination = preview_directory(root, out_dir)
+        for name in ('modules.draft.json', 'evidence.draft.json'):
+            contained_path(root, (destination / name).relative_to(root).as_posix())
     by_id = {m['id']: m for m in output['modules']}
     for module in output['modules']:
         neighbors = module.get('children', []) + ([module['parent']] if module.get('parent') else [])
@@ -109,7 +115,12 @@ def generate(root, mapping, reports, ledger=None, write=False, out_dir=None, new
         path = guide_path(root, document)
         originals[path] = path.read_bytes() if path.exists() else None
         old_doc = original_docs[mid]
-        if path.is_file():
+        if write:
+            if originals[path] is None:
+                raise ValueError(f'{mid}: creating a guide requires a preview; run draft.py without --write')
+            # Preserve all bytes outside the navigation block, including CRLF.
+            text = originals[path].decode('utf-8')
+        elif path.is_file():
             text = path.read_text(encoding='utf-8')
         elif safe_path(root, old_doc).is_file():
             text = relocate_links(root, safe_path(root, old_doc).read_text(encoding='utf-8'), old_doc, document)
@@ -131,8 +142,11 @@ def generate(root, mapping, reports, ledger=None, write=False, out_dir=None, new
         content = f'## {heading}\n\n{note}\n\n' + ('\n'.join(links) or '无父子模块导航。')
         content += '\n\n| 源码类别（仅直接归属） | 文件 | 索引符号 |\n| --- | --- | --- |\n' + rows
         text = replace_managed(text, 'draft-navigation', content)
-        # Only navigation/statistics are regenerated. Semantic sections are initialized
-        # once and stay editable; rerunning the generator must not erase reviewed prose.
+        if write:
+            # Preflight every guide before committing the navigation-only batch.
+            upgrade(root, module, normalize_newlines(text), known, legacy='guide_format' not in mapping, write=True)
+            writes[path] = text
+            continue
         sections = ([('项目定位', 'purpose', '待核实：根据项目入口说明用途与使用者。'),
                      ('架构与数据流', 'architecture', '待核实：根据关键实现补充流程。'),
                      ('构建/运行/测试', 'commands', '待核实：记录命令来源、前提及真实执行状态。')]
@@ -141,10 +155,20 @@ def generate(root, mapping, reports, ledger=None, write=False, out_dir=None, new
                      ('功能点清单', 'behavior', '待核实：根据具体能力说明触发、处理和结果。'),
                      ('依赖与协作', 'collaboration', '待核实：阅读双方调用位置后补充。'),
                      ('测试与验证', 'tests', str(review.get('test', {}).get('status', 'not_reviewed')) + '；' + str(review.get('test', {}).get('reason', '尚未审阅')))])
+        from completeness import section_keys
+        existing = section_keys(text)
         for title, key, prompt in sections:
-            from completeness import has_section
-            if not has_section(text, key):
+            if key not in existing:
+                if key == 'behavior' and needs_features(module):
+                    text += f'\n## {title}\n'
+                    continue
                 text += f'\n## {title}\n\n<!-- agentsmd:placeholder {key} -->\n{prompt}\n<!-- agentsmd:endplaceholder -->\n'
+        # Upgrade old feature sections only in the preview. Subsequent runs keep
+        # authored cells and append blank rows for newly registered capabilities.
+        text = upgrade(root, module, text, known, legacy='guide_format' not in mapping)
+        from evidence import CLAIM_MARKER
+        authored = {match[1] for _, marker in parse_document(text).markers
+                    if (match := CLAIM_MARKER.fullmatch(marker))}
         capabilities = review.get('capabilities') or ([{'id': 'unclassified', 'title': '尚未登记的主要能力', 'aspects': {}}] if module.get('files') else [])
         for capability in capabilities:
             aspects = capability.get('aspects', {})
@@ -170,7 +194,7 @@ def generate(root, mapping, reports, ledger=None, write=False, out_dir=None, new
                         claims.append(claim)
                         known[cid] = claim
                     # Preserve any authored claim block verbatim, even when its hash is stale.
-                    if re.search(r'<!--\s*agentsmd:claim\s+' + re.escape(cid) + r'\s*-->', text):
+                    if cid in authored:
                         continue
                     body = f'待核实：{capability["title"]}的{ASPECT_TITLES[aspect]}。以下仅为阅读候选，不表示已确认。'
                     if claim['evidence']:
@@ -184,16 +208,16 @@ def generate(root, mapping, reports, ledger=None, write=False, out_dir=None, new
     for path, original in originals.items():
         if (path.read_bytes() if path.exists() else None) != original:
             raise ValueError(f'guide changed during generation: {path}; rerun')
-    for name in ('modules.draft.json', 'evidence.draft.json'):
-        contained_path(root, (destination / name).relative_to(root).as_posix())
     from guidewrites import apply, json_bytes
     batch = {path.relative_to(root).as_posix(): text.encode('utf-8') for path, text in writes.items()}
     before = {path.relative_to(root).as_posix(): value for path, value in originals.items()}
-    for name, value in [('modules.draft.json', output), ('evidence.draft.json', {'schema_version': 2, 'root': str(root), 'claims': claims})]:
-        path = destination / name
-        relative = path.relative_to(root).as_posix()
-        before[relative] = dependencies[path] if path in dependencies else (path.read_bytes() if path.exists() else None)
-        batch[relative] = json_bytes(value)
+    if not write:
+        draft_ledger = {'schema_version': 2, **(ledger or {}), 'root': str(root), 'claims': claims}
+        for name, value in [('modules.draft.json', output), ('evidence.draft.json', draft_ledger)]:
+            relative = (destination / name).relative_to(root).as_posix()
+            path = contained_path(root, relative)
+            before[relative] = dependencies[path] if path in dependencies else (path.read_bytes() if path.exists() else None)
+            batch[relative] = json_bytes(value)
     apply(root, batch, before, dependencies=dependencies)
     return output, claims
 
@@ -228,6 +252,8 @@ def main():
             mapping = read_json(map_path)
             require(mapping_errors(mapping))
             ledger_path = paired_ledger(root, mapping, args.ledger)
+            if not ledger_path.exists():
+                raise ValueError(f'required evidence ledger missing: {ledger_path}')
             inputs[ledger_path] = ledger_path.read_bytes()
             final, ledger = promote(root, mapping, read_json(ledger_path), load_reports(root, args.report), inputs,
                                     delivery=args.delivery or 'complete')
@@ -244,7 +270,10 @@ def main():
         if ledger_path.exists(): inputs[ledger_path] = ledger_path.read_bytes()
         ledger = read_json(ledger_path) if ledger_path.exists() else None
         generated, claims = generate(root, mapping, load_reports(root, args.report), ledger, args.write, out_dir, args.new_preview, inputs)
-        print(f'{len(generated["modules"])} guide drafts, {len(claims)} evidence records; review before capture')
+        if args.write:
+            print(f'Updated navigation and statistics in {len(generated["modules"])} guides')
+        else:
+            print(f'{len(generated["modules"])} guide drafts, {len(claims)} evidence records; strict-v1: review migrated rows and fill empty behavior/evidence cells before capture')
     except (OSError, ValueError, KeyError) as exc:
         ap.error(str(exc))
 

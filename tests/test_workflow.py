@@ -168,6 +168,67 @@ class Workflow(unittest.TestCase):
         errors, _ = modules.check(self.root, mapping, reports)
         self.assertTrue(any('execution metadata' in e for e in errors))
 
+    def test_status_must_be_visible_outside_examples_attributes_and_link_targets(self):
+        reports, mapping, ledger = self.fixture()
+        module = mapping['modules'][0]
+        module['review']['scope'] = 'sampled'
+        claim = ledger['claims'][0]
+        for status, label in [('unknown', '待核实'), ('inferred', '推断')]:
+            claim.update(status=status, reason='Review pending')
+            for hidden in ('<!-- {} -->', '`{}`', '<span title="{}">结论</span>',
+                           '[说明](https://example.com/{})', '![{}](icon.png)', '[{}]: note.md',
+                           'https://example.com/{}', '    {}', '-     {}',
+                           '[ref]: #note\n  "{}"\n', '[ref]: #note\n  ({} title)\n',
+                           '> [ref]: #note\n>  "{}"\n', '- [ref]: #note "{}"\n',
+                           '* * *\n\n    {}', '- - -\n\n    {}',
+                           '<span hidden><span>备注</span>{}</span>',
+                           '<span title="x > 0 {}">说明</span>'):
+                with self.subTest(status=status, hidden=hidden):
+                    self.write('AGENTS.md', '<!-- agentsmd:claim service-run -->\n' +
+                               hidden.format(label + "抽样") + '\n' + claim['statement'] + '\n<!-- agentsmd:endclaim -->\n')
+                    captured = evidence.capture(self.root, ledger, reports)
+                    errors = evidence.check(self.root, captured, mapping, reports)[0]
+                    self.assertTrue(any('visible in prose' in e for e in errors), errors)
+                    self.assertTrue(any('sampled review must be visible' in e for e in modules.check(self.root, mapping, reports)[0]))
+            self.write('AGENTS.md', '<!-- agentsmd:claim service-run -->\n[' + label + '][status]\n' +
+                       claim['statement'] + '\n<!-- agentsmd:endclaim -->\n[抽样](#限制)\n\n[status]: #限制\n')
+            captured = evidence.capture(self.root, ledger, reports)
+            self.assertEqual(evidence.check(self.root, captured, mapping, reports)[0], [])
+            self.assertEqual(modules.check(self.root, mapping, reports)[0], [])
+            self.write('AGENTS.md', '<!-- agentsmd:claim service-run -->\n_' + status.title() +
+                       '_ whether the result is stable.\n' + claim['statement'] +
+                       '\n<!-- agentsmd:endclaim -->\n_Sampled_ review only.\n')
+            captured = evidence.capture(self.root, ledger, reports)
+            self.assertEqual(evidence.check(self.root, captured, mapping, reports)[0], [])
+            self.assertEqual(modules.check(self.root, mapping, reports)[0], [])
+
+    def test_confirmed_cross_module_sources_require_reading_by_the_owner(self):
+        reports, mapping, ledger = self.fixture()
+        module = mapping['modules'][0]
+        module['files'] = ['service.py']
+        module['review'].update(scope='sampled', reviewed_files=['service.py'])
+        owner = {'id': 'cli', 'document': 'AGENTS.cli.md', 'files': ['caller.py'],
+                 'review': {'scope': 'sampled', 'reviewed_files': []}}
+        mapping['modules'].append(owner)
+        mapping['delivery']['mode'] = 'sampled'
+        self.write('AGENTS.cli.md', '抽样审阅。')
+        self.write('config.yaml', 'enabled: true\n')
+        claim = ledger['claims'][0]
+        self.write('AGENTS.md', '<!-- agentsmd:claim service-run -->\n' + claim['statement'] +
+                   '\n[caller.py:L3](caller.py#L3) [config.yaml:L1](config.yaml#L1)\n<!-- agentsmd:endclaim -->')
+        claim['evidence'].extend([{'path': 'caller.py', 'line': 3, 'role': 'caller'},
+                                  {'path': 'config.yaml', 'line': 1, 'role': 'configuration'}])
+        captured = evidence.capture(self.root, ledger, reports)
+        def errors():
+            return evidence.check(self.root, captured, mapping, reports)[0]
+        self.assertTrue(any('caller.py' in e and 'reviewed_files' in e for e in errors()))
+        owner['review']['reviewed_files'] = ['caller.py']
+        self.assertEqual(errors(), [])
+        owner['review']['exclusions'] = [{'path': 'caller.py', 'reason': 'Excluded'}]
+        self.assertTrue(any('caller.py' in e and 'reviewed_files' in e for e in errors()))
+        mapping['modules'].pop()
+        self.assertTrue(any('caller.py' in e and 'owner' in e for e in errors()))
+
     def test_diff_range_filter_and_transitive_dependents(self):
         reports, mapping, ledger = self.fixture()
         old = reports[1]
@@ -257,6 +318,7 @@ class Workflow(unittest.TestCase):
                        for aspect in ('input', 'failure', 'configuration')}}}]
             from reviewstate import record
             mapping['modules'][0]['review']['scope'] = 'sampled'
+            mapping['modules'][0]['review']['reviewed_files'] = [path]
             mapping = record(self.root, mapping, reports, ['.'])
             self.assertEqual(evidence.check(self.root, ledger, mapping, reports, require_modules=True)[0], [])
             (self.root / path).unlink()

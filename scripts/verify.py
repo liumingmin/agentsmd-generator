@@ -14,8 +14,10 @@ import os
 import re
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from citations import LABEL, REF_PAT, unlinked_citations, valid_anchors
+from markdownlinks import without_fences
+from modules import is_source
 
-REF_PAT = re.compile(r'\[([^\]\n]+):L(\d+)(?:-L(\d+))?\]')
 LINK_PAT = re.compile(r'\[([^\]\n]*)\]\((<[^>\n]+>|[^\s)]+)(?:\s+["\'][^\n]*?["\'])?\)')
 FIELD_PAT = re.compile(r'`(\w+)\.(\w+)`\(L(\d+)\)')
 STAT_PAT = re.compile(r'<!--\s*agentsmd:stats\s+(\{.*?\})\s*-->')
@@ -30,22 +32,6 @@ def iter_docs(root):
             if re.fullmatch(r'(?i)agents(?:\..+)?\.md', name):
                 docs.append((Path(current) / name).relative_to(root).as_posix())
     return sorted(docs)
-
-
-def without_fences(text):
-    lines, fence = [], None
-    for line in text.splitlines(keepends=True):
-        marker = re.match(r'^\s{0,3}(`{3,}|~{3,})', line)
-        if marker:
-            token = marker.group(1)
-            if fence is None:
-                fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence):
-                fence = None
-            lines.append('\n')
-        else:
-            lines.append('\n' if fence else line)
-    return ''.join(lines)
 
 
 def root_path(root, ref):
@@ -63,7 +49,7 @@ def local_link_target(md, link):
     return Path(md).parent / unquote(parsed.path)
 
 
-def validate(root, reports, docs, root_document=None, texts=None):
+def validate(root, reports, docs, root_document=None, texts=None, *, check_sections=True):
     from schemas import report_errors
     errors = [error for source, report in reports.items() for error in report_errors(report, source)]
     warnings, checked = [], 0
@@ -110,24 +96,32 @@ def validate(root, reports, docs, root_document=None, texts=None):
         if any(not f.get('content_hash') for f in report.get('files') or []):
             warnings.append(f'{source}: 旧索引缺少内容哈希，无法完整检查新鲜度')
 
+    def check_range(md, match):
+        ref, start, end = match[1], int(match[2]), int(match[3] or match[2])
+        try:
+            count, _ = read_source(ref)
+            if not 1 <= start <= end <= count:
+                errors.append(f'{md}: {ref}:L{start}-L{end} 超出有效范围 1..{count}')
+        except (OSError, ValueError) as exc:
+            errors.append(f'{md}: 引用文件无法读取 {ref}: {exc}')
+        return start, end
+
     for md in docs:
         raw = texts[md] if texts is not None and md in texts else (root / md).read_text(encoding='utf-8')
         text = without_fences(raw)
         import markdownlinks
         links, visible = markdownlinks.analyze(raw)
-        for match in REF_PAT.finditer(visible):
-            ref, start, end = match.group(1), int(match.group(2)), int(match.group(3) or match.group(2))
+        for match in unlinked_citations(markdownlinks.prose_mask(links, visible)):
             checked += 1
-            try:
-                count, _ = read_source(ref)
-                if not 1 <= start <= end <= count:
-                    errors.append(f'{md}: {ref}:L{start}-L{end} 超出有效范围 1..{count}')
-            except (OSError, ValueError) as exc:
-                errors.append(f'{md}: 引用文件无法读取 {ref}: {exc}')
+            check_range(md, match)
+            errors.append(f'{md}: source citation requires a clickable target: {match[0]}')
         for item in links:
             label, link = item.label, item.target
+            ref_match = LABEL.fullmatch(label) if not item.image else None
             target = local_link_target(md, link)
             if target is None:
+                if ref_match and (not link or link.startswith(('#', '?'))):
+                    errors.append(f'{md}: numbered source citation must link to a file: {label}')
                 continue
             checked += 1
             path = (root / target).resolve()
@@ -139,20 +133,21 @@ def validate(root, reports, docs, root_document=None, texts=None):
             if not planned and not path.exists():
                 errors.append(f'{md}: 死链 -> {link}')
                 continue
-            ref_match = re.fullmatch(r'(.+):L(\d+)(?:-L(\d+))?', label)
             fragment = urlsplit(link.strip('<>')).fragment
             if ref_match:
-                try:
-                    if root_path(root, ref_match.group(1)) != path.resolve():
-                        errors.append(f'{md}: 引用标签与链接目标不一致: {label} -> {link}')
-                    expected = 'L' + ref_match.group(2)
-                    if ref_match.group(3):
-                        expected += '-L' + ref_match.group(3)
-                    if fragment and fragment != expected:
-                        errors.append(f'{md}: 行号标签与锚点不一致: {label} -> {link}')
-                except ValueError as exc:
-                    errors.append(f'{md}: {exc}')
-            elif re.fullmatch(r'L\d+(?:-L\d+)?', fragment):
+                checked += 1
+                start, end = check_range(md, ref_match)
+                if ref_match[1] != relative:
+                    errors.append(f'{md}: 引用标签与链接目标不一致: {label} -> {link}')
+                if fragment not in valid_anchors(start, end):
+                    errors.append(f'{md}: 行号标签与锚点不一致: {label} -> {link}')
+                continue
+            # Whole-file navigation can omit a line only with a literal file label.
+            file_label = label[1:-1] if label.startswith('`') and label.endswith('`') else label
+            if (not item.image and is_source(relative, files.get(relative, {})) and path.is_file()
+                    and (fragment or file_label not in (relative, path.name))):
+                errors.append(f'{md}: source citation requires a path and line label: {link}')
+            if re.fullmatch(r'L\d+(?:-L\d+)?', fragment):
                 nums = [int(n) for n in re.findall(r'\d+', fragment)]
                 try:
                     count = len(texts[relative].splitlines()) if planned else len(path.read_bytes().splitlines())
@@ -180,9 +175,11 @@ def validate(root, reports, docs, root_document=None, texts=None):
                         errors.append(f'{md}: {source} 的 {key} 文档值 {spec[key]} != 索引值 {stats.get(key)}')
             except (KeyError, ValueError, TypeError) as exc:
                 errors.append(f'{md}: agentsmd:stats 标记无效: {exc}')
-        from completeness import section_errors
-        is_root = md == root_document if root_document is not None else Path(md).name.lower() == 'agents.md'
-        warnings.extend(f'{md}: {message}' for message in section_errors(text, is_root))
+        # Mapped guides are checked by modules.check with their capability registry.
+        if check_sections:
+            from completeness import section_errors
+            is_root = md == root_document if root_document is not None else Path(md).name.lower() == 'agents.md'
+            warnings.extend(f'{md}: {message}' for message in section_errors(raw, is_root))
     return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings)), checked
 
 
@@ -258,21 +255,22 @@ def run_checks(args):
     docs = [md for md in docs if md not in missing_docs]
     if not docs:
         raise ValueError('未找到 AGENTS*.md 文档')
-    root_document = next((m['document'] for m in mapping['modules'] if m['id'] == mapping['root_module']), None) if mapping else None
-    errors, warnings, checked = validate(root, reports, docs, root_document)
+    errors, warnings, checked = validate(root, reports, docs, check_sections=mapping is None)
     errors.extend(mode_errors)
     errors.extend(f'missing module document: {md}' for md in missing_docs)
     try:
         if mapping is not None:
             import evidence
             import modules
+            from strict_features import strict_map
             errs, warns = modules.check(root, mapping, all_reports, require_reviewed=args.require_reviewed,
-                                        confirmed_ids=evidence.confirmed_ids(ledger) if ledger is not None else None)
+                                        confirmed_ids=evidence.confirmed_ids(ledger) if ledger is not None else None, ledger=ledger)
             errors.extend(errs); warnings.extend(warns)
             if evidence_path.exists():
                 errs, warns = evidence.check(root, ledger, mapping, all_reports, args.require_reviewed)
                 errors.extend(errs); warnings.extend(warns)
-            elif args.require_reviewed:
+            elif args.require_reviewed and not strict_map(mapping):
+                # Strict maps require the ledger in modules.check, including sampled delivery.
                 errors.append('required evidence ledger missing')
         elif args.modules or args.require_reviewed or evidence_path.exists():
             errors.append('module map missing; required for evidence/review checks')

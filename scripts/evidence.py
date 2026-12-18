@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Bind important Markdown claims to versioned source ranges and symbol identities."""
 import argparse
+from bisect import bisect_left
 import copy
+from dataclasses import dataclass
 import re
 from pathlib import Path
 from artifacts import read_json, write_json, safe_path, file_map, load_reports, ledger_path as paired_ledger
 from scanpolicy import digest
-from citations import validate_citations
+from citations import validate_visible_citations
+from completeness import capability_claims, unfinished
+from feature_entries import CapabilityNames, document_prose
+from markdownlinks import Link, TableRow, active_mask, normalize_newlines, visible_status, visible_text
+from modules import is_source
 
-BLOCK = re.compile(r'<!--\s*agentsmd:claim\s+([A-Za-z0-9_.:-]+)\s*-->(.*?)<!--\s*agentsmd:endclaim\s*-->', re.S)
+CLAIM_OPEN = re.compile(r'<!--\s*agentsmd:claim\s+')
+CLAIM_MARKER = re.compile(CLAIM_OPEN.pattern + r'([A-Za-z0-9_.:-]+)\s*-->')
+BLOCK = re.compile(CLAIM_MARKER.pattern + r'(.*?)<!--\s*agentsmd:endclaim\s*-->', re.S)
 ROLES = {'entrypoint', 'implementation', 'caller', 'callee', 'configuration', 'interface', 'test'}
 KINDS = {'behavior', 'flow', 'configuration', 'interface', 'test'}
 # Caller and configuration references establish context, not the behavior of the entrypoint.
@@ -19,22 +27,64 @@ def confirmed_ids(ledger):
     return {claim['id'] for claim in ledger['claims'] if claim['status'] == 'confirmed'}
 
 
+def capability_names(mapping):
+    return {module['id']: CapabilityNames(caps) for module in mapping['modules']
+            if (caps := module.get('review', {}).get('capabilities'))}
+
+
 def blocks(root, document):
     return parse_blocks(safe_path(root, document).read_text(encoding='utf-8'), document)
 
 
-def parse_blocks(text, document):
-    from verify import without_fences
-    text = without_fences(text)
+def parse_blocks(text, document, *, markers=None):
+    # Locate markers outside examples, then capture the original block. Code
+    # cannot prove a claim, but editing it must invalidate the statement hash.
+    text = normalize_newlines(text)
+    if markers is None:
+        markers = active_mask(text, keep_comments=True)
     found = {}
-    for match in BLOCK.finditer(text):
-        cid, statement = match.groups()
-        if cid in found or 'agentsmd:claim' in statement:
+    for match in BLOCK.finditer(markers):
+        cid = match[1]
+        if cid in found or CLAIM_OPEN.search(match[2]):
             raise ValueError(f'{document}: duplicate/nested claim block {cid}')
-        found[cid] = statement.strip()
-    if len(found) != len(re.findall(r'<!--\s*agentsmd:claim\s+', text)) or len(found) != len(re.findall(r'<!--\s*agentsmd:endclaim\s*-->', text)):
+        statement = text[match.start(2):match.end(2)].strip('\n')
+        found[cid] = statement if statement.strip() else ''
+    if (len(found) != len(CLAIM_OPEN.findall(markers)) or
+            len(found) != len(re.findall(r'<!--\s*agentsmd:endclaim\s*-->', markers))):
         raise ValueError(f'{document}: unbalanced claim markers')
     return found
+
+
+def claim_views(text, names=None):
+    """Slice the document's rendered content, retaining outer HTML and definition context."""
+    return visible_claims(document_prose(text, names))
+
+
+@dataclass(frozen=True)
+class ClaimView:
+    links: list[Link]
+    prose: str
+    tables: dict[int, TableRow]
+    declarations: list[tuple[int, str]]
+
+
+def visible_claims(document):
+    """Preserve the original three-value views for standalone script callers."""
+    return {cid: (view.links, view.prose, view.tables) for cid, view in claim_sections(document).items()}
+
+
+def claim_sections(document):
+    links, prose = document.links, document.named
+    starts = [link.start for link in links]
+    rows = sorted(document.tables)
+    views = {}
+    for match in BLOCK.finditer(document.active):
+        start, end = match.span(2)
+        local = links[bisect_left(starts, start):bisect_left(starts, end)]
+        tables = {pos - start: document.tables[pos] for pos in rows[bisect_left(rows, start):bisect_left(rows, end)]}
+        views[match[1]] = ClaimView([link for link in local if link.end <= end], prose[start:end], tables,
+                                    document.declarations_in(start, end))
+    return views
 
 
 def resolve_ref(root, ref, files):
@@ -80,6 +130,39 @@ def capture(root, ledger, reports):
     return captured
 
 
+def capability_evidence_errors(module, by_claim, *, complete):
+    """Check confirmed references in both deliveries. Only complete reviews require coverage."""
+    mid, review = module['id'], module.get('review', {})
+    errors, linked_paths = [], set()
+    for cap in review.get('capabilities', []):
+        cap_id, aspects = cap['id'], cap.get('aspects', {})
+        if complete:
+            for aspect, item in aspects.items():
+                if item.get('status') == 'covered':
+                    for cid in item.get('claims', []):
+                        if by_claim.get(cid, {}).get('aspect') != aspect:
+                            errors.append(f'{mid}/{cap_id}: {cid} does not prove aspect {aspect}')
+            executable = any(by_claim.get(cid, {}).get('kind') in ('behavior', 'flow', 'test')
+                             for cid in cap.get('claims', []))
+            if executable and aspects.get('success', {}).get('status') != 'covered':
+                errors.append(f'{mid}/{cap_id}: executable capability requires a covered success result')
+        for cid in sorted(capability_claims(cap)):
+            claim = by_claim.get(cid, {})
+            if not complete and claim.get('status') != 'confirmed':
+                continue
+            if claim.get('module') != mid or claim.get('capability') != cap_id or claim.get('status') != 'confirmed':
+                errors.append(f'{mid}/{cap_id}: missing/unconfirmed capability claim {cid}')
+            elif complete:
+                linked_paths.update(ref['path'] for ref in claim['evidence'] if ref['role'] in ENTRYPOINT_ROLES)
+            if claim.get('aspect') == 'configuration' and claim.get('kind') != 'configuration':
+                errors.append(f'{cid}: configuration aspect needs configuration source and implementation evidence')
+    if complete:
+        supporting = review.get('supporting_entrypoints', {})
+        for path in sorted(set(review.get('entrypoint', [])) - linked_paths - supporting.keys()):
+            errors.append(f'{mid}: entrypoint {path} needs confirmed capability evidence or a supporting_entrypoints reason')
+    return errors
+
+
 def check(root, ledger, mapping, reports, require_modules=False):
     from schemas import mapping_errors, ledger_errors
     errors, warnings, cache = mapping_errors(mapping) + ledger_errors(ledger), [], {}
@@ -89,11 +172,33 @@ def check(root, ledger, mapping, reports, require_modules=False):
         errors.append('evidence ledger root mismatch')
     modules = {m['id']: m for m in mapping['modules']}
     files = file_map(reports)
-    documents = {}
+    # Cross-module callers, tests and other supporting sources follow their own
+    # module's reading record. A frozen hash also exists for excluded files.
+    owners, names = {}, capability_names(mapping)
+    for owner in mapping['modules']:
+        review = owner.get('review', {})
+        read = set(review.get('reviewed_files', [])) - {e['path'] for e in review.get('exclusions', [])}
+        for path in owner.get('files', []):
+            owners.setdefault(path, []).append((owner['id'], path in read))
+    delivery = require_modules or mapping.get('delivery', {}).get('mode') in ('complete', 'sampled')
+    from strict_features import needs_features, strict_map
+    strict_format = strict_map(mapping)
+    bindings = {}
+    if strict_format:
+        for m in modules.values():
+            for cap in m.get('review', {}).get('capabilities', []):
+                for aspect, item in cap.get('aspects', {}).items():
+                    if item.get('status') == 'covered':
+                        for cid in item.get('claims', []):
+                            bindings.setdefault(cid, set()).add((m['id'], cap['id'], aspect))
+    documents, statuses, views = {}, {}, {}
+    module_names = {m['document']: names.get(m['id']) for m in mapping['modules']}
     def document_blocks(document):
         if document not in cache:
-            documents[document] = safe_path(root, document).read_text(encoding='utf-8')
-            cache[document] = parse_blocks(documents[document], document)
+            text = safe_path(root, document).read_text(encoding='utf-8')
+            view = documents[document] = document_prose(text, module_names.get(document))
+            cache[document] = parse_blocks(text, document, markers=view.active)
+            views[document] = claim_sections(view)
         return cache[document]
     seen, covered, claim_documents = set(), set(), {}
     for claim in ledger.get('claims', []):
@@ -114,17 +219,25 @@ def check(root, ledger, mapping, reports, require_modules=False):
             document = claim['document']
             statement = document_blocks(document).get(cid)
             if statement and status == 'confirmed':
-                from completeness import unfinished
                 errors.extend(f'{cid}: {message}' for message in unfinished(statement))
             if statement:
-                errors.extend(f'{cid}: {error}' for error in validate_citations(
-                    root, document, statement, claim.get('evidence', []), documents[document], confirmed=status == 'confirmed'))
+                section = views[document][cid]
+                errors.extend(f'{cid}: {error}' for error in validate_visible_citations(
+                    root, document, section.links, section.prose, claim.get('evidence', []),
+                    confirmed=status == 'confirmed', names=names.get(claim['module']), tables=section.tables,
+                    declarations=section.declarations,
+                    expected_capability=claim.get('capability')))
             if not statement or claim.get('statement') != statement or claim.get('statement_hash') != digest(statement):
                 errors.append(f'{cid}: missing or changed Markdown claim; review then recapture')
-            if status == 'inferred' and statement and not re.search(r'推断|推测|inferred', statement, re.I):
-                errors.append(f'{cid}: inferred status must be visible in prose')
-            if status == 'unknown' and statement and not re.search(r'待核实|未确认|unknown|unconfirmed', statement, re.I):
-                errors.append(f'{cid}: unknown status must be visible in prose')
+            if status in ('inferred', 'unknown') and statement:
+                if document not in statuses:
+                    view = documents[document]
+                    mask = visible_status(view.links, view.visible)
+                    statuses[document] = {m[1]: visible_text(mask[m.start(2):m.end(2)])
+                                          for m in BLOCK.finditer(view.active)}
+                pattern = r'推断|推测|\binferred\b' if status == 'inferred' else r'待核实|未确认|\b(?:unknown|unconfirmed)\b'
+                if not re.search(pattern, statuses[document].get(cid, ''), re.I):
+                    errors.append(f'{cid}: {status} status must be visible in prose')
         except (OSError, ValueError, KeyError) as exc:
             errors.append(f'{cid}: {exc}')
         refs = claim.get('evidence', [])
@@ -137,6 +250,10 @@ def check(root, ledger, mapping, reports, require_modules=False):
         if status == 'confirmed' and not required <= roles:
             errors.append(f"{cid}: confirmed {kind} needs roles {', '.join(sorted(required))}")
         if status == 'confirmed' and module:
+            if strict_format and (delivery or module.get('review', {}).get('scope') == 'complete'):
+                expected = (module['id'], claim.get('capability'), claim.get('aspect'))
+                if bindings.get(cid) != {expected}:
+                    errors.append(f'{cid}: confirmed claim needs exactly one matching covered capability aspect')
             owned = set(module.get('files', []))
             primary_roles = {'behavior': {'implementation'}, 'flow': {'callee'}, 'interface': {'interface'}}.get(kind, set())
             # Declaration-only and test-only modules should not invent a runtime workflow.
@@ -148,6 +265,15 @@ def check(root, ledger, mapping, reports, require_modules=False):
                 else:
                     covered.add(claim.get('module'))
         for ref in refs:
+            path = ref['path']
+            if status == 'confirmed' and is_source(path, files.get(path, {})):
+                records = owners.get(path, [])
+                strict = delivery or (module and module.get('review', {}).get('scope') == 'complete')
+                issues = errors if strict else warnings
+                if len(records) != 1 or path not in files:
+                    issues.append(f'{cid}: confirmed source {path} needs one owner in the analysis scope')
+                elif not records[0][1]:
+                    issues.append(f'{cid}: confirmed source {path} must be in {records[0][0]} reviewed_files and not excluded')
             try:
                 current = resolve_ref(root, ref, files)
                 # Unrelated edits outside this range are allowed; whole-file hash is retained for audit.
@@ -159,38 +285,15 @@ def check(root, ledger, mapping, reports, require_modules=False):
     by_claim = {c.get('id'): c for c in ledger.get('claims', [])}
     for module in modules.values():
         review = module.get('review', {})
-        if require_modules or review.get('scope') == 'complete':
+        complete = require_modules or review.get('scope') == 'complete'
+        if complete:
             from reviewstate import freshness
             errors.extend(freshness(root, module, files))
             from modules import check_capabilities
-            if module.get('files'):
+            if needs_features(module, strict=strict_format):
                 errors.extend(check_capabilities(module['id'], review.get('capabilities', [])))
-            linked_paths = set()
-            for capability in review.get('capabilities', []):
-                cap_id = capability['id']
-                primary = capability.get('claims', [])
-                aspects = capability.get('aspects', {})
-                for aspect, item in aspects.items():
-                    if item.get('status') == 'covered':
-                        for claim_id in item.get('claims', []):
-                            claim = by_claim.get(claim_id, {})
-                            if claim.get('aspect') != aspect:
-                                errors.append(f'{module["id"]}/{cap_id}: {claim_id} does not prove aspect {aspect}')
-                            primary = primary + [claim_id]
-                primary_claims = [by_claim.get(cid, {}) for cid in capability.get('claims', [])]
-                if any(c.get('kind') in ('behavior', 'flow', 'test') for c in primary_claims) and aspects.get('success', {}).get('status') != 'covered':
-                    errors.append(f'{module["id"]}/{cap_id}: executable capability requires a covered success result')
-                for claim_id in set(primary):
-                    claim = by_claim.get(claim_id, {})
-                    if claim.get('module') != module['id'] or claim.get('capability') != cap_id or claim.get('status') != 'confirmed':
-                        errors.append(f'{module["id"]}/{cap_id}: missing/unconfirmed capability claim {claim_id}')
-                    else:
-                        linked_paths.update(ref['path'] for ref in claim['evidence'] if ref['role'] in ENTRYPOINT_ROLES)
-                    if claim.get('aspect') == 'configuration' and claim.get('kind') != 'configuration':
-                        errors.append(f'{claim_id}: configuration aspect needs configuration source and implementation evidence')
-            supporting = review.get('supporting_entrypoints', {})
-            for path in sorted(set(review.get('entrypoint', [])) - linked_paths - supporting.keys()):
-                errors.append(f'{module["id"]}: entrypoint {path} needs confirmed capability evidence or a supporting_entrypoints reason')
+        if complete or (strict_format and delivery):
+            errors.extend(capability_evidence_errors(module, by_claim, complete=complete))
         document = module['document']
         try:
             for cid in document_blocks(document):

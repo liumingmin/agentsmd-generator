@@ -25,12 +25,12 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class Delivery(unittest.TestCase):
-    def fixture(self):
+    def fixture(self, *, strict=False):
         case = test_quality.Quality()
         case.setUp()
         self.addCleanup(case.doCleanups)
         reports, mapping, module, ledger = case.fixture()
-        case.complete(mapping, module)
+        case.complete(mapping, module, strict=strict)
         return case, reports, mapping, module, ledger
 
     def saved(self, case, reports, mapping, ledger):
@@ -81,11 +81,12 @@ class Delivery(unittest.TestCase):
                 with self.assertRaises(ValueError): draft.generate(case.root, mapping, reports, out_dir=directory)
         source = case.root / 'src/service.py'
         original = source.read_bytes()
-        (case.root / '.agentsmd').mkdir()
-        (case.root / '.agentsmd/evidence.draft.json').symlink_to(source)
-        with self.assertRaises(ValueError): draft.generate(case.root, mapping, reports, write=True)
+        directory = case.root / '.agentsmd/drafts'
+        directory.mkdir(parents=True)
+        (directory / 'evidence.draft.json').symlink_to(source)
+        with self.assertRaisesRegex(ValueError, 'symlink'): draft.generate(case.root, mapping, reports)
         self.assertEqual(source.read_bytes(), original)
-        self.assertFalse((case.root / '.agentsmd/modules.draft.json').exists())
+        self.assertFalse((directory / 'modules.draft.json').exists())
 
     def test_new_function_outside_bound_evidence_expires_complete_review(self):
         case, reports, mapping, module, ledger = self.fixture()
@@ -133,12 +134,20 @@ class Delivery(unittest.TestCase):
         self.assertTrue(any('review snapshot missing' in w for w in warnings))
         self.assertNotIn('source_hashes', module['review'])
 
-    def test_generator_placeholders_cannot_pass_full_strict_delivery(self):
-        case, reports, mapping, module, ledger = self.fixture()
+    def root_preview(self):
+        """Initialize the root scaffold through the preview workflow."""
+        case, reports, mapping, module, ledger = self.fixture(strict=True)
         (case.root / 'AGENTS.md').write_text(f'[src]({module["document"]})\n')
-        draft.generate(case.root, mapping, reports, ledger, write=True)
         self.saved(case, reports, mapping, ledger)
-        result = self.cli(case, 'verify.py', '--require-reviewed', '--strict', '--json')
+        preview, claims = draft.generate(case.root, mapping, reports, ledger)
+        directory = case.root / preview['preview']['directory']
+        captured = evidence.capture(case.root, {'claims': claims}, reports)
+        artifacts.write_json(directory / 'evidence.draft.json', captured)
+        return case, reports, preview, captured, directory / 'modules.draft.json'
+
+    def test_generator_placeholders_cannot_pass_full_strict_delivery(self):
+        case, _, _, _, path = self.root_preview()
+        result = self.cli(case, 'verify.py', '--modules', str(path), '--require-reviewed', '--strict', '--json')
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         data = json.loads(result.stdout)
         self.assertTrue(any(d['code'] == 'draft.incomplete' for d in data['diagnostics']))
@@ -146,9 +155,7 @@ class Delivery(unittest.TestCase):
         self.assertTrue(any(d['module'] == '.' for d in data['diagnostics']))
 
     def test_reviewed_prose_and_explicit_unknowns_can_pass_full_delivery(self):
-        case, reports, mapping, module, ledger = self.fixture()
-        (case.root / 'AGENTS.md').write_text(f'[src]({module["document"]})\n')
-        draft.generate(case.root, mapping, reports, ledger, write=True)
+        case, _, mapping, _, path = self.root_preview()
         replacements = {
             'purpose': '用于演示参数校验和计算的独立样例。',
             'architecture': '入口校验参数后计算结果。',
@@ -162,7 +169,10 @@ class Delivery(unittest.TestCase):
             for key, prose in replacements.items():
                 text = re.sub(r'<!-- agentsmd:placeholder ' + key + r' -->.*?<!-- agentsmd:endplaceholder -->', prose, text, flags=re.S)
             doc.write_text(text + '\n## 待核实事项\n线上部署环境尚未确认，本次未访问线上。\n')
-        self.saved(case, reports, mapping, ledger)
+        result = self.cli(case, 'verify.py', '--modules', str(path), '--require-reviewed', '--strict', '--json')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.cli(case, 'draft.py', '--promote')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.cli(case, 'verify.py', '--require-reviewed', '--strict', '--json')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)['error_count'], 0)
@@ -180,13 +190,11 @@ class Delivery(unittest.TestCase):
         self.assertEqual(completeness.unfinished('```markdown\n<!-- agentsmd:placeholder demo -->\n```'), [])
 
     def test_rerunning_generator_preserves_reviewed_semantic_sections(self):
-        case, reports, mapping, module, ledger = self.fixture()
-        (case.root / 'AGENTS.md').write_text(f'[src]({module["document"]})\n')
-        draft.generate(case.root, mapping, reports, ledger, write=True)
-        doc = case.root / 'AGENTS.md'
+        case, reports, mapping, ledger, _ = self.root_preview()
+        doc = case.root / mapping['modules'][0]['document']
         text = doc.read_text().replace('<!-- agentsmd:placeholder architecture -->\n待核实：根据关键实现补充流程。\n<!-- agentsmd:endplaceholder -->', '已阅读的架构说明与调用顺序。')
         doc.write_text(text)
-        draft.generate(case.root, mapping, reports, ledger, write=True)
+        draft.generate(case.root, mapping, reports, ledger)
         self.assertIn('已阅读的架构说明与调用顺序。', doc.read_text())
         self.assertNotIn('根据关键实现补充流程', doc.read_text())
 

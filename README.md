@@ -73,7 +73,7 @@ python3 /path/to/skill/scripts/modules.py record-review --root /path/to/project 
 python3 /path/to/skill/scripts/teststate.py --root /path/to/project \
   --map /path/to/project/.agentsmd/drafts/modules.draft.json --module storage --cwd . -- python3 -m unittest discover -s tests
 
-# 完成阅读后更新预览地图的范围/能力记录，刷新管理区；不会覆盖已写正文
+# 完成阅读后更新预览地图的范围和能力记录，刷新管理区，核对迁移结果及新增行
 python3 /path/to/skill/scripts/draft.py --root /path/to/project \
   --map /path/to/project/.agentsmd/drafts/modules.draft.json
 
@@ -100,7 +100,7 @@ python3 /path/to/skill/scripts/verify.py --root /path/to/project --require-revie
 
 完整检查还要求必要说明有正文，不能仅保留导航或空标题；支持中英文标题及 `agentsmd:section` 自定义章节标记。测试结果绑定扫描范围内源码、测试、配置与依赖清单，输入变化后只作为历史结果，重新记录阅读不会刷新测试。生成器按方面寻找候选证据，缺失时明确标注。批量生成中断后，执行 `draft.py --root /path/to/project --recover` 恢复；冲突编辑会保留并报告，恢复前停止生成和交付。
 
-扫描报告将命令行选项与实际合并策略分别保存，校验会重新读取当前项目配置；删除排除项也能发现新增应分析文件。旧报告缺少选项来源时需重新分析并核对地图。候选定位排除注释和字符串内容。预览记录最终路径及目标基线，--promote 保留人工正文、同步迁移导航和证据；--write 仅用于最终地图。转正不会确认草稿或刷新源码证明，目标出现其他编辑时会报告冲突。
+扫描报告将命令行选项与实际合并策略分别保存，校验会重新读取当前项目配置；删除排除项也能发现新增应分析文件。旧报告缺少选项来源时需重新分析并核对地图。候选定位排除注释和字符串内容。预览记录最终路径及目标基线，--promote 保留人工正文、同步迁移导航和证据；`--write` 只刷新已有正式文档的导航和统计。转正不会确认草稿或刷新源码证明，目标出现其他编辑时会报告冲突。
 
 默认重跑会继续已保存的预览会话，避免用新目标基线搭配旧正文；--new-preview 只在空目录创建。链接迁移保留标签、标题和代码示例，并支持引用式链接。JS/TS 候选依赖有效 TypeScript AST，整个 JSX 表达式保守跳过；缺少可靠解析时不给自动候选。
 
@@ -126,6 +126,10 @@ python3 /path/to/skill/scripts/callgraph.py --ast /path/to/ast.json --root /path
 Python 索引工具支持 `--exclude`、`--no-gitignore`，`codeindex.py` 还支持 `--ext .ts,.py`。Go 单独运行未指定 `-selection` 时保留 legacy walk，扫描口径可能不同，推荐统一入口。扫描策略可配置在目标 `.agentsmd/config.json`；非 Git 副本不宣称应用 `.gitignore`。
 
 ## 增量更新
+
+新建或更新导览时，`draft.py` 在预览中使用 `strict-v1`。每个直接拥有源码或已登记能力的模块用一张“能力 ID、功能名称、行为说明、源码证据”表，按 ID 逐项核对，证据必须带路径、行号并属于该能力的已确认结论。详见[模块模板](references/module-doc-template.md)。
+
+旧正式文档可只读检查。更新时用原预览地图重跑生成器，已转正的项目用 `--new-preview` 指定新空目录。检查迁移结果，处理保留的原文、补充记录和空白单元格，再捕获、校验、转正。旧预览不能直接发布。完整交付和抽样交付均需保留配套证据清单。`--strict` 仍只控制警告是否导致失败。
 
 重跑统一入口保留不可变历史版本，`*.old.json` 指向上一整组；人工地图与证据清单不被覆盖。分别比较 `ast`、`index` 和 `context` 快照：
 
