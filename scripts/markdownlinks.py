@@ -155,6 +155,32 @@ def html_literal_end(source, tag, limit):
     return None
 
 
+def preformatted_end(source, pos, limit):
+    """Find the matching </pre> in rendered markup, ignoring comments and attributes."""
+    depth = 1
+    while tag := HTML_TOKEN.search(source, pos, limit):
+        pos = html_literal_end(source, tag, limit) or tag.end()
+        if tag['name'] and tag['name'].casefold() == 'pre':
+            depth += -1 if tag['closing'] else 1
+            if not depth:
+                return pos
+    return None
+
+
+def pre_container(lines, index, containers):
+    """Keep full multiline HTML tokens, excluding quote prefixes and sibling items."""
+    quotes = sum(indent is None for indent, _ in containers)
+    parts = [lines[index]]
+    for i in range(index + 1, len(lines)):
+        raw = lines[i]
+        depth, _ = strip_containers(raw.rstrip('\r\n').expandtabs(4), containers)
+        if depth < len(containers):
+            break
+        prefix = quote_prefix_end(raw, quotes)
+        parts.append(' ' * prefix + raw[prefix:])
+    return ''.join(parts)
+
+
 def cell_spans(row):
     """Split at unescaped pipes, excluding the optional outer borders."""
     edges = [-1, *(match.start() for match in TABLE_PIPE.finditer(row)), len(row)]
@@ -187,6 +213,15 @@ def table_start(lines, index, content, containers):
     return (width, delimiter) if depth == len(containers) and width else None
 
 
+def prefix_length(raw, columns):
+    """Translate expanded container indentation back to original offsets."""
+    prefix = column = 0
+    while column < columns:
+        column += 4 - column % 4 if raw[prefix] == '\t' else 1
+        prefix += 1
+    return prefix
+
+
 def table_rows(lines, index, start, content, containers, items):
     """A table interrupts paragraphs. Its body ends before another block."""
     header = table_start(lines, index, content, containers)
@@ -206,11 +241,7 @@ def table_rows(lines, index, start, content, containers, items):
                 break
         # Only the container prefix was measured in expanded columns. All
         # following offsets, including escaped pipes, refer to the raw line.
-        width_before = len(expanded) - len(value)
-        prefix = column = 0
-        while column < width_before:
-            column += 4 - column % 4 if raw[prefix] == '\t' else 1
-            prefix += 1
+        prefix = prefix_length(raw, len(expanded) - len(value))
         end = start + len(raw)
         kind = 'header' if n == index else 'delimiter' if n == index + 1 else 'body'
         spans = cell_spans(raw[prefix:].rstrip('\r\n'))
@@ -230,6 +261,7 @@ class ListLayout:
         self.groups = {}
         self.loose = set()
         self.paragraphs = {}
+        self.lead = None
 
     def observe(self, containers, markers, start, blank_line, after_empty_item):
         # Include depth in the key: "- - text" opens two items at one offset.
@@ -267,13 +299,32 @@ class ListLayout:
     def tight(self, start):
         return start in self.paragraphs and self.paragraphs[start] not in self.loose
 
+    def record_list_span(self, block, spans):
+        """Pair a list with its preceding text in the same parent container."""
+        if block.kind == 'boundary':
+            return
+        path = self.previous
+        for level, (indent, opened) in enumerate(path):
+            if indent is None:
+                continue
+            _, first, _ = self.groups[level, opened]
+            if first in spans:
+                # Siblings, continuations and nested blocks extend the same list.
+                spans[first] = spans[first][0], block.end
+            elif first == block.start and self.lead and self.lead[0] == path[:level]:
+                spans[first] = self.lead[1], block.end
+        # A Setext underline belongs to the preceding title text.
+        if block.kind != 'setext':
+            self.lead = (path, block) if block.kind in ('text', 'atx') else None
+
 
 def document_blocks(text, *, container_spans=None, list_layout=None):
     """Resolve containers, definitions and paragraph interruptions in a single pass."""
     containers, fence, html_end = [], None, None
     paragraph = empty_item = False
     lines = text.splitlines(keepends=True)
-    end = consumed = 0
+    pre_sources = {0: (0, text)}
+    end = consumed = pre_end = 0
     for index, line in enumerate(lines):
         start, end = end, end + len(line)
         if start < consumed:
@@ -290,6 +341,8 @@ def document_blocks(text, *, container_spans=None, list_layout=None):
         if depth < len(containers) and (not paragraph or block_boundary(content)):
             if container_spans is not None:
                 container_spans.extend((opened, start) for _, opened in containers[depth:])
+            for level in range(depth + 1, len(containers) + 1):
+                pre_sources.pop(level, None)
             del containers[depth:]
             fence, html_end, paragraph = None, None, False
         if html_end == '' and not content.strip():
@@ -335,6 +388,18 @@ def document_blocks(text, *, container_spans=None, list_layout=None):
                 html_end = special_html_end(special)
             elif raw_tag:
                 html_end = '</' + raw_tag[1].lower() + '>'
+                if html_end == '</pre>':
+                    # Reuse the aligned HTML stream for repeated examples in
+                    # one container. Never match a later sibling's closing tag.
+                    level = len(containers)
+                    base, source = pre_sources.get(level, (0, ''))
+                    # Lazy paragraph continuations can interrupt this stream
+                    # without ending the enclosing Markdown list or quote.
+                    if start >= base + len(source):
+                        base, source = pre_sources[level] = start, pre_container(lines, index, containers)
+                    opening = HTML_TAG.match(source, text.index('<', start, end) - base)
+                    close = preformatted_end(source, opening.end(), len(source)) if opening else None
+                    pre_end = base + (close or len(source))
             elif BLOCK_TAG.match(content) or (
                     not paragraph and not content.startswith('    ') and HTML_TAG.fullmatch(content.strip())):
                 html_end = ''
@@ -344,9 +409,10 @@ def document_blocks(text, *, container_spans=None, list_layout=None):
             if html_end == '</pre>':
                 # Tags in a preformatted example have no effect on the guide.
                 # Its closing line may still contain real HTML after </pre>.
-                close = re.search(r'</pre>', line, re.I)
-                prefix = close.end() if close else len(line)
-            if html_end and html_end in content.lower():
+                prefix = min(pre_end, end) - start
+                if end >= pre_end:
+                    html_end = None
+            elif html_end and html_end in content.lower():
                 html_end = None
         elif fence:
             if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
@@ -377,10 +443,12 @@ def document_blocks(text, *, container_spans=None, list_layout=None):
                     yield definition
                     continue
         continuation = paragraph and kind == 'text'
-        # Lazy continuation lines need not repeat all enclosing quote marks.
-        if continuation or kind in ('html', 'comment', 'raw'):
-            matched = containers[:depth] if continuation else containers
-            quotes = sum(indent is None for indent, _ in matched)
+        if kind == 'text':
+            # Only the prefixes actually consumed on this line count, including
+            # nested containers and lazy continuations without quote markers.
+            prefix = prefix_length(line, len(expanded) - len(content))
+        elif kind in ('html', 'comment', 'raw'):
+            quotes = sum(indent is None for indent, _ in containers)
             prefix = max(prefix, quote_prefix_end(line, quotes))
         yield Block(start, end, kind, items, continuation=continuation, prefix=prefix)
         paragraph = kind == 'text'
@@ -401,6 +469,46 @@ class Heading:
     level: int
     title_start: int
     title_end: int
+
+
+def marker_parts(marker):
+    return marker[4:-3].strip().removeprefix('agentsmd:').split()
+
+
+def managed_region(markers, name, *, table_cells=()):
+    """Validate the original marker order before hiding or replacing a region."""
+    start = closing = end = None
+    depth = 0
+    for pos, marker in markers:
+        parts = marker_parts(marker)
+        if not parts:
+            continue
+        tag = parts[0]
+        if tag in (name, 'end' + name) and len(parts) != 1:
+            raise ValueError(f'invalid managed {name} marker')
+        if tag == name:
+            if start is not None or end is not None:
+                raise ValueError(f'unbalanced/duplicate managed {name} block')
+            if depth:
+                raise ValueError(f'{name} overlaps claim')
+            start = pos
+        elif tag == 'end' + name:
+            if start is None or end is not None:
+                raise ValueError(f'unbalanced/duplicate managed {name} block')
+            closing, end = pos, pos + len(marker)
+        elif tag in ('claim', 'endclaim'):
+            if start is not None and end is None:
+                raise ValueError(f'{name} overlaps claim')
+            depth = depth + 1 if tag == 'claim' else max(0, depth - 1)
+    if start is None:
+        return None
+    if end is None:
+        raise ValueError(f'unbalanced/duplicate managed {name} block')
+    # Statistics tables inside a region are expected. A delimiter in a
+    # cell would split its row when the multiline navigation is inserted.
+    if any(a <= start < b or a <= closing < b for a, b in table_cells):
+        raise ValueError(f'{name} marker inside Markdown table')
+    return start, end
 
 
 @dataclass(frozen=True)
@@ -425,23 +533,39 @@ class Document:
 
     def managed_span(self, name):
         """Return the sole ordered pair's original span, including both comments."""
-        opening, closing = f'<!-- agentsmd:{name} -->', f'<!-- agentsmd:end{name} -->'
-        matches = [(pos, marker) for pos, marker in self.markers if marker in (opening, closing)]
-        if not matches:
-            return None
-        if len(matches) != 2 or matches[0][1] != opening or matches[1][1] != closing:
-            raise ValueError(f'unbalanced/duplicate managed {name} block')
-        return matches[0][0], matches[1][0] + len(closing)
+        cells = (span for span in self.paragraphs if span[0] in self.cell_starts)
+        return managed_region(self.markers, name, table_cells=cells)
+
+
+def record_body_spans(text, block, paragraphs, spans):
+    """Collect paragraph text and table data cells without their container syntax."""
+    if block.kind == 'text':
+        start = block.start + block.prefix
+        if block.items and block.items[-1] == block.start:
+            # A task marker belongs to the list item, including its check mark.
+            if text[start:start + 3] in ('[ ]', '[x]', '[X]') and text[start + 3:start + 4].isspace():
+                start += 3
+        spans.append((start, block.end))
+    elif block.kind == 'setext':
+        # The preceding paragraph just became a heading.
+        while spans and spans[-1][0] >= paragraphs[-1][0]:
+            spans.pop()
+    elif block.table and block.table.kind == 'body':
+        spans.extend((block.start + a, block.start + b) for a, b in block.table.cells)
 
 
 def parse_document(text, keep_comments=False, inline_names=(), *, list_items=None, dividers=None, headings=None,
-                   references=None, tables=None, code_spans=None, autolinks=None):
+                   references=None, tables=None, code_spans=None, autolinks=None, list_spans=None, body_spans=None):
     output = list(text)
     paragraphs, definitions = [], {}
     markup_spans, prefixes, containers = [], [], []
     cell_starts = set()
     layout = ListLayout()
     for block in document_blocks(text, container_spans=containers, list_layout=layout):
+        if body_spans is not None:
+            record_body_spans(text, block, paragraphs, body_spans)
+        if list_spans is not None:
+            layout.record_list_span(block, list_spans)
         # The renderer closes an ATX or Setext heading even inside a tight
         # list. An ordinary element opened in its title cannot outlive it.
         if block.kind == 'setext':
@@ -886,6 +1010,32 @@ def links(text):
     return analyze(text)[0]
 
 
+def document_destinations(document, links):
+    """Index each relocatable position once, independently of reference counts.
+
+    An effective definition inside a reviewed block belongs to that block,
+    even if its last use elsewhere disappears. Outside reviewed blocks retain
+    the usual behavior of leaving unused definitions untouched.
+    """
+    result = {link.destination_start: (link.destination_end, link.target) for link in links}
+    if not document.definitions or not document.markers:
+        return result
+    markers = iter(document.markers)
+    next_marker = next(markers, None)
+    inside = False
+    # Definitions are in document order. The parser keeps the first definition
+    # for each normalized reference ID, excluding shadowed definitions.
+    for start, end, target in document.definitions.values():
+        while next_marker and next_marker[0] < start:
+            parts = marker_parts(next_marker[1])
+            if parts and parts[0] in ('content', 'claim', 'endcontent', 'endclaim'):
+                inside = parts[0] in ('content', 'claim')
+            next_marker = next(markers, None)
+        if inside:
+            result[start] = (end, target)
+    return result
+
+
 def prose_mask(links, visible, *, keep_labels=False, fill=' '):
     """Preserve source offsets while hiding destinations and images."""
     prose = list(visible)
@@ -897,6 +1047,15 @@ def prose_mask(links, visible, *, keep_labels=False, fill=' '):
         else:
             blank(prose, link.start, link.end, fill)
     return ''.join(prose)
+
+
+def body_mask(links, visible, spans):
+    """Preserve source offsets for slicing claims, sections and individual cells."""
+    prose = prose_mask(links, visible)
+    output = ['\n' if ch == '\n' else ' ' for ch in visible]
+    for start, end in spans:
+        output[start:end] = prose[start:end]
+    return ''.join(output)
 
 
 class HiddenFormatting:
@@ -1111,6 +1270,16 @@ def mask_html(prose, source, scope_ends, containers, markers):
         # the last paragraph and the enclosing document can end together.
         inline_end = scope_ends.get(tag.start())
         scope = active[-1] if active else (0, limit)
+        if name == 'pre' and not tag['closing']:
+            # mask_inline only assigns an inline end to <pre> in a table
+            # cell. The cell has no implicit paragraph to close, and its
+            # closing tag ends even an unterminated example.
+            if inline_end is None:
+                hidden.close_inline(tag.start())
+            boundary = inline_end or scope[1]
+            cursor = preformatted_end(source, cursor, boundary) or boundary
+            hide_inline(prose, tag.start(), cursor)
+            continue
         is_hidden = not tag['closing'] and (name == 'template' or any(
             re.match(r'\s+hidden(?=[\s=]|$)', attr[0], re.I) for attr in HTML_ATTRIBUTE.finditer(tag['attrs'])))
         formatting.boundary(name, tag['closing'], tag.start())
@@ -1156,12 +1325,34 @@ def visible_status(links, visible):
     return ''.join(output)
 
 
-def rewrite(text, transform):
+def destination_path_end(raw, target):
+    """Locate the decoded URL's path boundary in the original Markdown."""
+    path = target.partition('?')[0].partition('#')[0]
+    if path == target:
+        return len(raw)
+    if raw == target:
+        return len(path)
+    # Escapes and character references can shorten the path or encode the
+    # separator itself. Never split at the '#' of a numeric entity in a path.
+    for pos in range(len(path), len(raw)):
+        if raw[pos] in '\\&#?' and decode(raw[:pos]) == path:
+            return pos
+    raise ValueError(f'cannot locate Markdown URL path boundary: {raw}')
+
+
+def rewrite(text, transform, *, path_only=False):
+    """Pass decoded targets to transform, optionally replacing just their paths."""
+    document = parse_document(text)
+    destinations = document_destinations(document, document_links(text, document))
     edits = {}
-    for link in links(text):
-        key = link.destination_start, link.destination_end
-        if key not in edits:
-            target = transform(link.target)
-            if target is not None and target != link.target: edits[key] = target
+    for start, (end, target) in destinations.items():
+        replacement = transform(target)
+        if replacement is None:
+            continue
+        if path_only:
+            end = start + destination_path_end(text[start:end], target)
+            target = text[start:end]
+        if replacement != target:
+            edits[start, end] = replacement
     for (start, end), value in sorted(edits.items(), reverse=True): text = text[:start] + value + text[end:]
     return text

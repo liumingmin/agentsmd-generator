@@ -16,6 +16,7 @@ def code(message):
         ('expected ', 'schema.invalid'), ('required field', 'schema.invalid'),
         ('must be at least', 'schema.invalid'), ('unknown capability aspect', 'schema.invalid'),
         ('duplicate guide target', 'guide.duplicate'), ('target', 'guide.target'),
+        ('claim confirmation', 'evidence.unconfirmed'), ('section claims', 'evidence.unconfirmed'),
         ('review stale', 'review.stale'), ('review snapshot', 'review.stale'),
         ('review source', 'review.stale'), ('unreviewed', 'review.incomplete'),
         ('review scope', 'review.incomplete'), ('reviewed_files', 'review.incomplete'),

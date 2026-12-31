@@ -38,7 +38,7 @@ class Publication(unittest.TestCase):
 
     def preview(self):
         case = self.case()
-        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module)
+        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module, strict=True)
         self.save(case, reports, mapping, ledger)
         preview, claims = draft.generate(case.root, mapping, reports, ledger)
         captured = evidence.capture(case.root, {'claims': claims}, reports)
@@ -194,7 +194,7 @@ class Publication(unittest.TestCase):
         case = self.case()
         case.write('extra.py', 'def extra(): return 2\n')
         config = case.write('.agentsmd/config.json', '{"exclude":["extra.py"]}')
-        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module)
+        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module, strict=True)
         self.save(case, reports, mapping, ledger)
         preview, claims = draft.generate(case.root, mapping, reports, ledger)
         captured = evidence.capture(case.root, {'claims': claims}, reports)
@@ -206,7 +206,7 @@ class Publication(unittest.TestCase):
 
     def test_nested_final_documents_and_preview_links_pass_complete_cli_verification(self):
         case = self.case()
-        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module)
+        reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module, strict=True)
         destinations = {'AGENTS.md': 'docs/AGENTS.project.md', module['document']: 'docs/deep folder/AGENTS.feature.md'}
         for entry in mapping['modules']:
             old, final = entry['document'], destinations[entry['document']]
@@ -217,6 +217,7 @@ class Publication(unittest.TestCase):
         self.save(case, reports, mapping, ledger)
         preview, claims = draft.generate(case.root, mapping, reports, ledger)
         captured = evidence.capture(case.root, {'claims': claims}, reports)
+        artifacts.write_json(artifacts.ledger_path(case.root, preview), captured)
         promotion.promote(case.root, preview, captured, reports)
         result = self.cli(case, 'verify.py', '--require-reviewed', '--strict', '--json')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

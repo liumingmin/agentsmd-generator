@@ -15,7 +15,7 @@ def raw_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, mode=None, before_replace=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
@@ -25,6 +25,10 @@ def atomic_json(path, value):
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        if before_replace:
+            before_replace()
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -95,10 +99,10 @@ def paths(out, names=('context.json', 'ast.json', 'index.json'), pinned=None):
 
 
 @contextmanager
-def writer_lock(out):
+def writer_lock(out, *, name='.publish.lock', busy='another analysis publisher is running'):
     """Kernel locks release on process termination; no stale PID lock recovery needed."""
     out.mkdir(parents=True, exist_ok=True)
-    with (out / '.publish.lock').open('a+b') as stream:
+    with (out / name).open('a+b') as stream:
         if os.name == 'nt':
             import msvcrt
             stream.seek(0)
@@ -108,7 +112,7 @@ def writer_lock(out):
             try:
                 msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError as exc:
-                raise ValueError('another analysis publisher is running') from exc
+                raise ValueError(busy) from exc
             try:
                 yield
             finally:
@@ -119,7 +123,7 @@ def writer_lock(out):
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise ValueError('another analysis publisher is running') from exc
+                raise ValueError(busy) from exc
             try:
                 yield
             finally:

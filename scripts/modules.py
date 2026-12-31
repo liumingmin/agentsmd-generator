@@ -4,8 +4,10 @@ import argparse
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 import re
-from artifacts import file_map, ledger_path, load_reports, read_json, write_json, safe_path
+from artifacts import document_text, file_map, ledger_path, load_reports, read_json, write_json, safe_path
 from scanpolicy import SOURCE_EXTS, counts, digest
+from claimids import ASPECTS, assignment_errors
+from reviewstate import TEST_STATUSES, complete_scope_error
 
 
 def is_source(path, metadata):
@@ -63,43 +65,107 @@ def plan(root, reports, max_files=64, max_symbols=500):
                             'Ownership coverage does not mean source reading or test coverage.']}
 
 
-def linked_documents(root, document):
+def linked_documents(root, document, text=None, *, parsed_links=None, documents=None):
     from markdownlinks import links
-    text = safe_path(root, document).read_text(encoding='utf-8')
+    if text is None:
+        text = safe_path(root, document).read_text(encoding='utf-8')
     result = set()
-    for link in links(text):
+    for link in (links(text) if parsed_links is None else parsed_links):
         if link.image: continue
         parsed = urlsplit(link.target)
         if not parsed.scheme and not parsed.netloc and parsed.path:
             target = (safe_path(root, document).parent / unquote(parsed.path)).resolve()
             if target.is_relative_to(root):
-                result.add(target.relative_to(root).as_posix())
+                relative = target.relative_to(root).as_posix()
+                result.add((documents.get(relative) if documents else None) or relative)
     return result
 
 
-def document_sections(module, root_id, text, confirmed_ids, *, root=None, strict=False, claims=None, partial=False):
+def document_sections(module, root_id, text, confirmed_ids, *, root=None, strict=False, claims=None, partial=False,
+                      legacy=False):
     """Use the same capability registry and claim bindings before and after relocation."""
     from completeness import section_errors
     from strict_features import needs_features, sources
-    capabilities = module.get('review', {}).get('capabilities', [])
+    review = module.get('review', {})
+    capabilities = review.get('capabilities', [])
     table = None
     if strict and needs_features(module):
-        table = dict(root=root, document=module['document'], partial=partial,
+        table = dict(root=root, document=module['document'], partial=partial, legacy=legacy,
                      allowed=sources(module, claims or {}))
-    if partial and table is None:
+    if partial and legacy and table is None:
         return []
-    issues = section_errors(text, module['id'] == root_id, confirmed_ids, capabilities, strict_table=table)
+    issues = section_errors(text, module['id'] == root_id, confirmed_ids, capabilities, strict_table=table,
+                            strict_v2=strict and not legacy, sampled=partial and not legacy, test_record=review.get('test'))
     return [f'{module["id"]}: {message}' for message in issues]
+
+
+def review_status_errors(content, scope, *, complete, delivery, has_sources=True, legacy=False):
+    """Check the visible review notice against the map, including stale generated notes."""
+    if legacy and not complete and scope != 'sampled' and delivery != 'sampled':
+        return []
+    from completeness import unfinished_visible
+    from explanation import has_sampled_status, with_measurements
+    from guidepaths import GUIDE_NAME
+    from markdownlinks import LIST_ITEM, blank, document_links, parse_document, visible_status
+    from reviewstate import has_review_field, navigation_matches
+    tables, code = {}, {}
+    parsed = parse_document(content, tables=tables, code_spans=code)
+    visible = parsed.visible
+    errors = unfinished_visible(parsed.with_markers(visible)) if complete else []
+    span = parsed.managed_span('draft-navigation')
+    if not legacy and not span:
+        message = 'missing managed draft-navigation; rerun draft.py with the current module map'
+        if scope == 'sampled':
+            message = 'sampled review must be visible in generated navigation; ' + message
+        return errors + [message]
+    if not span and scope != 'sampled':
+        return errors
+    links = document_links(content, parsed)
+    # A neighbouring module may itself be called "sampled". Only standalone
+    # guide links in lists are navigation. Keep labels in authored fields.
+    status = list(visible_status(links, with_measurements(visible, content, code)))
+    for link in links:
+        start = content.rfind('\n', 0, link.start) + 1
+        if not LIST_ITEM.fullmatch(content[start:link.start]):
+            continue
+        end = content.find('\n', link.end)
+        if content[link.end:end if end >= 0 else None].strip():
+            continue
+        target = urlsplit(link.target)
+        if not target.scheme and not target.netloc and GUIDE_NAME.fullmatch(Path(unquote(target.path)).name):
+            blank(status, link.start, link.end)
+    status = ''.join(status)
+    if not legacy and any(has_review_field(status, tables, region)
+                          for region in ((0, span[0]), (span[1], len(content)))):
+        errors.append('review status outside generated navigation; keep review.scope in the module map only')
+    if span and (not legacy or complete or delivery == 'sampled'):
+        if not navigation_matches(status, span, tables, scope, has_sources, legacy=legacy):
+            errors.append('generated review status is stale; rerun draft.py with the current module map')
+    elif scope == 'sampled' and not has_sampled_status(status, tables=tables):
+        errors.append('sampled review must be visible in document')
+    return errors
 
 
 _PAIRED_LEDGER = object()
 
 
-def check(root, mapping, reports, documents=True, require_reviewed=False, confirmed_ids=None, ledger=_PAIRED_LEDGER):
-    from schemas import mapping_errors
-    errors, warnings = mapping_errors(mapping), []
+def delivery_errors(delivery, *, require_reviewed=False):
+    """Check the same declared boundaries before verification and promotion."""
+    mode = delivery.get('mode')
+    if require_reviewed and mode != 'complete':
+        return ['complete delivery requires confirmed module boundaries and delivery.mode=complete']
+    if mode in ('sampled', 'complete') and delivery.get('scope_confirmed') is not True:
+        return [f'confirm module boundaries before {mode} delivery (delivery.scope_confirmed=true)']
+    return []
+
+
+def check(root, mapping, reports, documents=True, require_reviewed=False, confirmed_ids=None, ledger=_PAIRED_LEDGER,
+          *, include_evidence=False, texts=None):
+    from schemas import mapping_structure_errors
+    errors, warnings = mapping_structure_errors(mapping), []
     if errors: return errors, warnings
-    from guidepaths import validate_targets
+    errors.extend(assignment_errors(mapping))
+    from guidepaths import BatchPaths, validate_targets
     try:
         validate_targets(root, [m['document'] for m in mapping['modules']])
     except ValueError as exc:
@@ -109,9 +175,18 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
         errors.append('module map root mismatch')
     if mapping.get('scope') != reports[0].get('scope'):
         errors.append('module map scope is stale; reconcile source ownership')
+    from strict_features import strict_map, needs_features, FORMAT, PREVIOUS_FORMAT
+    strict = strict_map(mapping)
+    from reviewblocks import ReviewDocument, final_targets, section_errors
+    from reviewstate import navigation_content
+    structured = mapping.get('guide_format') == FORMAT
+    targets = final_targets(mapping, root) if structured else None
+    current_format = structured or mapping.get('guide_format') == PREVIOUS_FORMAT
     delivery = mapping.get('delivery', {})
-    if require_reviewed and (delivery.get('mode') != 'complete' or delivery.get('scope_confirmed') is not True):
-        errors.append('complete delivery requires confirmed module boundaries and delivery.mode=complete')
+    # Apply the declared delivery to overviews too, even without --require-reviewed.
+    if documents and current_format and delivery.get('mode') == 'complete':
+        require_reviewed = True
+    errors.extend(delivery_errors(delivery, require_reviewed=require_reviewed))
     sources = source_files(reports)
     unindexed = sorted(p for p, f in sources.items() if 'symbols' not in f)
     if unindexed:
@@ -121,6 +196,7 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
     modules = mapping.get('modules', [])
     ids = [m['id'] for m in modules]
     docs = [m['document'] for m in modules]
+    document_paths = BatchPaths(root, {doc: doc for doc in docs})
     if len(set(ids)) != len(ids) or len(set(docs)) != len(docs):
         errors.append('duplicate module id or document')
     by_id = {m['id']: m for m in modules}
@@ -128,26 +204,39 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
     root_id = mapping.get('root_module')
     if root_id not in by_id or by_id[root_id].get('parent') is not None:
         errors.append('invalid root module')
-    from strict_features import strict_map, needs_features, FORMAT
-    strict = strict_map(mapping)
-    if documents and 'preview' in mapping and mapping.get('guide_format') != FORMAT:
-        errors.append('legacy preview: rerun draft.py to migrate to strict-v1 before delivery')
+    if documents and 'preview' in mapping and not structured:
+        errors.append(f'legacy preview: rebuild {FORMAT} from the final map with --new-preview and an empty --out-dir')
     # Standalone module checks use the selected map's own ledger. An explicit
     # missing ledger from verify must never fall back to a different session.
     if ledger is _PAIRED_LEDGER:
         ledger = None
         if documents and strict:
-            from schemas import ledger_errors
             try:
                 path = ledger_path(root, mapping)
                 if path.exists():
                     ledger = read_json(path)
-                    if issues := ledger_errors(ledger):
-                        return errors + issues, warnings
             except (OSError, ValueError) as exc:
                 return errors + [str(exc)], warnings
+    if ledger is not None:
+        from schemas import ledger_errors
+        if issues := ledger_errors(ledger):
+            return errors + issues, warnings
     if documents and strict and ledger is None and (require_reviewed or delivery.get('mode') in ('complete', 'sampled')):
         errors.append('required evidence ledger missing')
+    check_claims = current_format and (require_reviewed or delivery.get('mode') == 'sampled'
+                                       or any(m.get('review', {}).get('scope') == 'complete' for m in modules))
+    eligibility, review_documents = {}, {}
+    # Standalone module checks need the same proofs as verify and promotion.
+    # Keep the old global ID filter only for the legacy compatibility reader.
+    if documents and ledger is not None and (check_claims or include_evidence):
+        import evidence
+        issues, notes = evidence.check(root, ledger, mapping, reports, require_modules=require_reviewed,
+                                       eligibility=eligibility if current_format else None, texts=texts,
+                                       review_documents=review_documents)
+        errors.extend(issues)
+        warnings.extend(notes)
+        if not current_format and confirmed_ids is None:
+            confirmed_ids = evidence.confirmed_ids(ledger)
     claims = {c['id']: c for c in ledger['claims']} if ledger is not None else None
     test_inputs = None
     for module in modules:
@@ -177,21 +266,23 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
         scope = review.get('scope', 'unreviewed')
         if scope not in ('unreviewed', 'sampled', 'complete'):
             errors.append(f'{mid}: invalid review.scope')
-        if module.get('files') and scope != 'complete':
-            (errors if require_reviewed else warnings).append(f'{mid}: review scope is {scope}; not a complete review')
+        if (require_reviewed or module['files']) and (issue := complete_scope_error(module)):
+            (errors if require_reviewed else warnings).append(issue)
         complete = require_reviewed or scope == 'complete'
-        if module.get('files') and (complete or scope == 'sampled'):
+        document = module['document']
+        local_ids = confirmed_ids
+        if current_format:
+            checked = eligibility.get((mid, document))
+            local_ids = checked.confirmed if checked else frozenset()
+        # A verified local claim alone can qualify a sampled guide. Changing
+        # the declared scope cannot detach it from the reading snapshot.
+        frozen = structured and (bool(local_ids) or any(
+            item['status'] != 'pending' for item in review.get('sections', {}).values()))
+        if complete or scope == 'sampled' or frozen:
             from reviewstate import freshness
-            (errors if complete else warnings).extend(freshness(root, module, sources))
-        if documents and scope == 'sampled':
-            try:
-                content = safe_path(root, module['document']).read_text(encoding='utf-8')
-                from markdownlinks import status_mask, visible_text
-                if not re.search(r'抽样|未完成|\b(?:sampled|partial)\b', visible_text(status_mask(content)), re.I):
-                    errors.append(f'{mid}: sampled review must be visible in document')
-            except (OSError, ValueError):
-                pass  # Document errors are reported by navigation checks below.
-        if complete and module.get('files'):
+            (errors if complete or (structured and delivery.get('mode') == 'sampled') else warnings).extend(
+                freshness(root, module, sources, texts=texts))
+        if complete:
             reviewed = review.get('reviewed_files', [])
             exclusions = review.get('exclusions', [])
             excluded = [entry.get('path') for entry in exclusions]
@@ -202,8 +293,9 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
                 errors.append(f'{mid}: every owned source needs exactly one reviewed/excluded disposition')
             if not set(review.get('entrypoint', []) + review.get('implementation', [])) <= set(reviewed):
                 errors.append(f'{mid}: entrypoint/implementation must be in reviewed_files')
-        if complete and needs_features(module, strict=strict):
-            errors.extend(check_capabilities(mid, review.get('capabilities', [])))
+        partial = strict and delivery.get('mode') == 'sampled' and not complete
+        if (complete or partial) and needs_features(module, strict=strict):
+            errors.extend(check_capabilities(mid, review.get('capabilities', []), partial=partial))
         for role in ('entrypoint', 'implementation'):
             refs = review.get(role, [])
             if module.get('files') and not refs:
@@ -215,7 +307,7 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
         status = test.get('status')
         if module.get('files') and status in (None, 'not_reviewed'):
             missing.append('test disposition')
-        elif status not in ('not_reviewed', 'not_run', 'passed', 'failed', 'not_found', 'not_applicable'):
+        elif status not in TEST_STATUSES:
             errors.append(f'{mid}: invalid test status')
         if status not in (None, 'not_reviewed') and not test.get('reason'):
             errors.append(f'{mid}: test status needs a reason')
@@ -227,36 +319,40 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
                 errors.append(f'{mid}: test result contradicts exit code')
             try:
                 from teststate import snapshot, freshness as test_freshness
-                if test_inputs is None: test_inputs = snapshot(root, reports)
+                if test_inputs is None: test_inputs = snapshot(root, reports, texts=texts)
                 (errors if complete else warnings).extend(f'{mid}: {message}' for message in test_freshness(execution, test_inputs))
             except (OSError, ValueError) as exc:
                 errors.append(f'{mid}: test inputs unavailable: {exc}')
         if missing:
-            (errors if require_reviewed else warnings).append(f"{mid}: unreviewed {', '.join(missing)}")
+            (errors if complete else warnings).append(f"{mid}: unreviewed {', '.join(missing)}")
         if documents:
             try:
-                content = safe_path(root, module['document']).read_text(encoding='utf-8')
-                partial = strict and delivery.get('mode') == 'sampled' and not complete
-                (errors if complete or partial else warnings).extend(document_sections(
-                    module, root_id, content, confirmed_ids, root=root, strict=strict,
-                    claims=claims, partial=partial))
-                if complete:
-                    from completeness import unfinished_visible
-                    from markdownlinks import parse_document
-                    parsed = parse_document(content, keep_comments=True)
-                    visible = parsed.visible
-                    errors.extend(f'{mid}: {message}' for message in unfinished_visible(visible))
-                    # A prior sampled navigation block is generated status, not
-                    # authored behavior. Updating JSON alone must not conceal it.
-                    span = parsed.managed_span('draft-navigation')
-                    if scope == 'complete' and span and '抽样审阅，未完成整个模块。' in visible[span[0]:span[1]]:
-                        errors.append(f'{mid}: generated review status is stale; rerun draft.py with the current module map')
-                links = linked_documents(root, module['document'])
+                view = review_documents.get(document)
+                if view is not None:
+                    content = view.text
+                else:
+                    content = document_text(root, document, texts)
+                if structured:
+                    view = view or ReviewDocument(content)
+                    issues = section_errors(root, root_id, module, view, claims or {}, local_ids, targets,
+                                            partial=partial, complete=complete)
+                    (errors if complete or partial else warnings).extend(f'{mid}: {issue}' for issue in issues)
+                    expected = navigation_content(root, module, by_id, root_id, sources)
+                    errors.extend(f'{mid}: {issue}' for issue in view.navigation_errors(module, expected))
+                else:
+                    (errors if complete or partial else warnings).extend(document_sections(
+                        module, root_id, content, local_ids, root=root, strict=strict,
+                        claims=claims, partial=partial, legacy=not current_format))
+                    errors.extend(f'{mid}: {message}' for message in review_status_errors(
+                        content, scope, complete=complete, delivery=delivery.get('mode'),
+                        has_sources=bool(module['files']), legacy=not current_format))
+                links = linked_documents(root, document, content, parsed_links=view.links if view else None,
+                                         documents=document_paths)
                 required = module.get('children', []) + ([parent] if parent in by_id else [])
                 for other in required:
                     if by_id[other]['document'] not in links:
                         errors.append(f'{mid}: missing navigation link to {other}')
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, KeyError) as exc:
                 errors.append(f'{mid}: document unavailable: {exc}')
     for path in sorted(sources):
         if path not in owners:
@@ -267,15 +363,17 @@ def check(root, mapping, reports, documents=True, require_reviewed=False, confir
     return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))
 
 
-ASPECTS = ('input', 'success', 'failure', 'configuration')
-
-
-def check_capabilities(mid, capabilities):
+def check_capabilities(mid, capabilities, *, partial=False):
     errors = []
-    if not capabilities:
+    if not capabilities and not partial:
         return [f'{mid}: complete review requires a major capability checklist']
     for capability in capabilities:
         cid = capability.get('id')
+        if partial:
+            # The next preview can create a claim for any pending aspect.
+            if not capability.get('title'):
+                errors.append(f'{mid}/{cid}: capability needs a title for claim drafts')
+            continue
         if not capability.get('title') or capability.get('status') != 'reviewed':
             errors.append(f'{mid}/{cid}: capability is pending or lacks a title')
         if not capability.get('claims'):

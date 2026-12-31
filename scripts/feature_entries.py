@@ -1,14 +1,18 @@
 """Extract aligned descriptions, capability identities and links from Markdown."""
 from bisect import bisect_left
 from dataclasses import dataclass
+from functools import cached_property
+from pathlib import PurePosixPath
 import re
 from urllib.parse import unquote
 
-from explanation import (CODE_OPERAND, DEPENDENCY_VERB, EMPHASIS, METRIC, PAIRS,
-                         REVIEW_COLUMN, STATUS_COLUMN, explains_row, scan_group, signature_end)
+from explanation import (CODE_OPERAND, DEPENDENCY_VERB, EMPHASIS, METRIC, PAIRS, SOURCE_OPERAND,
+                         REVIEW_COLUMN, STATUS_COLUMN, explains_row, introduces_exclusions, scan_group,
+                         signature_end, with_measurements)
 from markdownlinks import (LIST_ITEM, MARKUP, THEMATIC_BREAK, Heading, Link, TableRow,
                            blank, document_blocks, document_links, escaped, mask_urls, parse_document,
-                           prose_mask, visible_text)
+                           prose_mask, visible_status, visible_text)
+from scanpolicy import SOURCE_EXTS
 
 
 COUNT_COLUMN = re.compile(r'(?:源?文件|(?:索引)?符号|代码行|测试|源码)(?:统计|数量|数)?|统计|数量|'
@@ -300,7 +304,7 @@ def qualified_description(value):
 
 def dependency_operation(value):
     """In a compact table require an actual call target or an operation on an object."""
-    text = EMPHASIS.sub('', ANCHOR_TOKEN.sub(' ', visible_text(value)))
+    text = EMPHASIS.sub('', ANCHOR_TOKEN.sub(' ', visible_text(value))).replace(SOURCE_OPERAND, '\ufffc')
     relation = DEPENDENCY_RELATION.search(text)
     if not relation:
         return False
@@ -479,6 +483,11 @@ class DocumentProse:
     declarations: list[tuple[int, str]]
     paragraphs: list[tuple[int, int]]
 
+    @cached_property
+    def status(self):
+        """Keep visible link labels and source offsets for status declarations."""
+        return visible_status(self.links, self.visible)
+
     def declarations_in(self, start, end):
         first = bisect_left(self.declarations, (start,))
         return self.declarations[first:bisect_left(self.declarations, (end,), first)]
@@ -536,14 +545,14 @@ def formatted_label(labels, start, end, code):
 def document_prose(text, names=None, references=None):
     """Use the same prose and identity masks for claims and feature sections."""
     headings, tables, code, labels = [], {}, {}, []
-    items, dividers, autolinks = {}, set(), {}
+    items, dividers, autolinks, list_spans = {}, set(), {}, {}
     document = parse_document(text, references=references, headings=headings, tables=tables, code_spans=code,
-                              list_items=items, dividers=dividers, autolinks=autolinks)
+                              list_items=items, dividers=dividers, autolinks=autolinks, list_spans=list_spans)
     links = document_links(text, document, labels, autolinks)
     visible = document.visible
-    # Render code in structural labels only. In prose retain an opaque object
-    # after a verb, never the example itself or a hidden/link destination.
-    plain = list(visible.replace('\ufffc', ' '))
+    # In prose keep only numeric measures and opaque code operands after
+    # verbs. Full literals belong to structural labels, never explanations.
+    plain = list(with_measurements(visible, text, code).replace('\ufffc', ' ').replace(SOURCE_OPERAND, ' '))
     for a, b in code.values():
         labels[a:b] = text[a:b]
     for action in CODE_OPERAND.finditer(text):
@@ -552,8 +561,10 @@ def document_prose(text, names=None, references=None):
             a, b = code[opening]
             # Require a letter or identifier character, not just counts such
             # as 2/15. Paths and identifiers may contain non-ASCII letters.
-            if re.fullmatch(r'(?=.*[^\W\d])[\w./:-]+(?:\(\))?', text[a:b].strip()):
-                plain[opening] = '\ufffc'
+            operand = text[a:b].strip()
+            if re.fullmatch(r'(?=.*[^\W\d])[\w./:-]+(?:\(\))?', operand):
+                suffix = PurePosixPath(operand.partition(':')[0]).suffix.lower()
+                plain[opening] = SOURCE_OPERAND if suffix in SOURCE_EXTS else '\ufffc'
     labels = ''.join(labels)
     rendered_titles = [(h, formatted_label(labels, h.title_start, h.title_end, code)) for h in headings]
     titles = [(h, title) for h, title in rendered_titles if h.level]
@@ -585,9 +596,25 @@ def document_prose(text, names=None, references=None):
         named = list(prose_mask(links, ''.join(plain)))
     else:
         named = narrative
+    # A list introduced as unreviewed cannot supply behavior or claim navigation.
+    # Keep visible links and source offsets intact for verification and relocation.
+    excluded = []
+    for start, (lead, end) in list_spans.items():
+        if excluded and start < excluded[-1][1]:
+            continue
+        if introduces_exclusions(''.join(narrative[lead.start:lead.end])):
+            excluded.append((start, end))
+            blank(narrative, start, end)
+            if names:
+                blank(named, start, end)
     anchors, heading, paragraph = [], 0, 0
+    exclusion = 0
     for link in links:
         if link.image:
+            continue
+        while exclusion < len(excluded) and excluded[exclusion][1] <= link.start:
+            exclusion += 1
+        if exclusion < len(excluded) and excluded[exclusion][0] <= link.start:
             continue
         while heading < len(headings) and headings[heading].end <= link.start:
             heading += 1

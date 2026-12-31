@@ -35,6 +35,9 @@ class DeliveryConsistency(unittest.TestCase):
         preview['delivery']['mode'] = 'draft'
         artifacts.write_json(path, preview)
         result = helper.cli(case, 'verify.py', '--modules', str(path), '--json')
+        self.assertIn('generated review status is stale', result.stdout)
+        draft.generate(case.root, preview, reports, captured)
+        result = helper.cli(case, 'verify.py', '--modules', str(path), '--json')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = helper.cli(case, 'verify.py', '--modules', str(path), '--delivery', 'sampled', '--json')
         self.assertEqual(result.returncode, 1)
@@ -61,6 +64,7 @@ class DeliveryConsistency(unittest.TestCase):
     def test_relocated_new_guide_targets_are_validated_against_the_publication_batch(self):
         helper = self.helper(); case = helper.case()
         reports, mapping, module, ledger = case.fixture(); case.complete(mapping, module, strict=True)
+        draft.generate(case.root, mapping, reports, ledger, write=True)
         destination = 'docs/new/AGENTS.service.md'
         old = module['document']
         authored = (case.root / old).read_text()
@@ -77,6 +81,7 @@ class DeliveryConsistency(unittest.TestCase):
         final = case.root / destination
         self.assertFalse(final.exists())
         self.assertIsNone(child['final_document_hash'])
+        artifacts.write_json(artifacts.ledger_path(case.root, preview), captured)
         promotion.promote(case.root, preview, captured, reports)
         self.assertTrue(final.exists())
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--json').returncode, 0)
@@ -109,11 +114,16 @@ class DeliveryConsistency(unittest.TestCase):
             promotion.promote(case.root, preview, captured, reports)
         doc.write_text(doc.read_text().replace('| 计算 |', '| 计算（`run`） |'))
         self.assertEqual(completeness.section_errors(doc.read_text(), capabilities=module['review']['capabilities']), [])
-        with self.assertRaisesRegex(ValueError, 'strict-v1'):
+        with self.assertRaisesRegex(ValueError, 'strict-v3'):
             promotion.promote(case.root, preview, captured, reports)
         doc.write_text(doc.read_text().replace('| 功能 | 输入/触发 | 核心行为与输出 | 关键实现 |',
                                                '| 能力 ID | 功能名称 | 行为说明 | 源码证据 |')
                        .replace('| 计算（`run`） | 调用 run(value) |', '| run | 计算 |'))
+        doc.write_text(doc.read_text().replace('## 功能点清单', '## 功能点清单\n<!-- agentsmd:content behavior -->')
+                       .replace('## 依赖与协作', '<!-- agentsmd:endcontent -->\n## 依赖与协作'))
+        from review import confirm_sections
+        preview = confirm_sections(case.root, preview, reports, 'src', ['behavior'], ledger=captured)
+        artifacts.write_json(case.root / preview['preview']['directory'] / 'modules.draft.json', preview)
         promotion.promote(case.root, preview, captured, reports)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict', '--json').returncode, 0)
         for body in ('| 功能 | 行为 |\n| --- | --- |\n',

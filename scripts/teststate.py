@@ -6,13 +6,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 import shlex
 import subprocess
-from artifacts import file_map, load_reports, read_json, safe_path
+from artifacts import file_map, load_reports, project_bytes, read_json, safe_path
 from scanpolicy import digest, select_files, current_selection
 from schemas import mapping_errors, require
 from snapshots import atomic_json
 
 
-def snapshot(root, reports):
+def snapshot(root, reports, *, texts=None):
     scope = reports[0].get('scope')
     selected = current_selection(root, scope) if scope else select_files(root)
     if selected['diagnostics']:
@@ -20,7 +20,7 @@ def snapshot(root, reports):
     paths = list(selected['files'])
     if (Path(root) / '.agentsmd/config.json').exists(): paths.append('.agentsmd/config.json')
     return {'scope': selected['scope'], 'source_hashes': {
-        path: digest(safe_path(root, path).read_bytes()) for path in paths}}
+        path: digest(project_bytes(root, safe_path(root, path), texts)) for path in paths}}
 
 
 def freshness(execution, current):

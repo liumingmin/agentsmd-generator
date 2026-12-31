@@ -1,12 +1,24 @@
 """Classify visible prose after markup and capability identities are resolved."""
 import re
-from markdownlinks import mask_urls, visible_text
+from markdownlinks import document_blocks, mask_urls, visible_text
 
 
 # Identify progress at clause level. Scope, completion and counts can appear
 # on either side of the action, or in an adjacent cell of the same row.
-REVIEW_CONTEXT = re.compile(r'审阅|审查|阅读|复核|抽查|抽样核查|进度|覆盖率|[已未待][审阅](?=\s*(?:\d|\W|$))|'
-                            r'\b(?:(?:un)?reviewed|review|sampled|sampling only|checked)\b', re.I)
+SAMPLE_CHECK = r'(?:抽查|抽样(?:检查|核查|审核|分析|验证))'
+REVIEW_ACTIVITY = re.compile(rf'审阅|审查|阅读|复核|{SAMPLE_CHECK}|\breview(?:ed|ing)?\b', re.I)
+# A check with an object may be the operation being documented. Restrictive
+# adverbs and sampling rates alone do not turn it into a progress report.
+CHECK_OPERATION = re.compile(rf'{SAMPLE_CHECK}|^(?:仅|只)?(?:检查|核查|校验|验证|分析|核对)')
+CHECK_REPORT = re.compile(r'(?:已经?|完成|做|作|进行|进度|尚未|待)了?$|^(?:本次|此次|目前)(?:仅|只)?$')
+CHECK_SCOPE = re.compile(r'(?:少?部分|全部|所有)?(?:源代码|源码|源文件|整个模块|入口文件)|'
+                         r'(?:少?部分|少量|若干|几个|个)(?:文件|模块|目录)')
+REVIEW_GAP = re.compile(r'(?:目前|本次)?(?:仍然?|尚|还|暂)?未能?(?:完全|全部|全面)?覆盖')
+GAP_LABEL = re.compile(REVIEW_GAP.pattern + r'(?:以下|如下|下列)?(?:的?(?:内容|范围|事项|部分|分支|场景|逻辑|流程|路径))?')
+GAP_LIST_LEAD = re.compile(GAP_LABEL.pattern + r'\s*[:：]\s*$')
+GAP_SUBJECT = re.compile(r'(?:的(?:分支|逻辑|流程|场景|路径)|(?:全部|所有|整个).+|源码|源文件|模块)$')
+REVIEW_CONTEXT = re.compile(REVIEW_ACTIVITY.pattern + r'|进度|覆盖率|[已未待][审阅](?=\s*(?:\d|\W|$))|'
+                            r'\b(?:unreviewed|sampled|sampling only|checked)\b', re.I)
 REVIEW_SCOPE = re.compile(r'文件|模块|源码|源代码|实现|功能点|全量|整体|\b(?:files?|modules?|code|implementation)\b', re.I)
 REVIEW_STATE = re.compile(r'未审|未完|未读|未覆盖|未纳入|尚未|待审|剩[下余]|其余|还剩|后续|下一轮|'
                           r'\b(?:pending|remaining|left|incomplete|partially|not yet)\b', re.I)
@@ -15,15 +27,20 @@ REVIEW_LEAD = re.compile(r'(?:目前|本次|现在|仍|还|暂|尚|仅|只)*(?:�
                          r'(?:the )?(?:remaining|pending|not yet)\b', re.I)
 REVIEW_WORK = re.compile(r'(?:分析|审阅|审查|核查|检查|通读|梳理|验证|复核|核对|覆盖|审|读)(?:工作|完毕|完成)?$|'
                          r'\b(?:review|reviewed|checked|completed?|sample)\b', re.I)
-BEHAVIOR = re.compile(r'(?:^|并且?|后|再|时|则|还会|将)(?:返回|抛出|报错|输出|上报|上传|写入|保存|发送|生成|触发|通知|回滚)|'
+GUARD_ACTION = r'(?:拒绝|提示|阻止|禁止|跳过|终止)'
+BEHAVIOR = re.compile(r'(?:^|并且?|后|再|时|则|会|将|应当|需要|必须)'
+                      rf'(?:返回|抛出|报错|输出|上报|上传|写入|保存|存储|发送|生成|触发|通知|回滚|{GUARD_ACTION})|'
                       r'\b(?:returns?|raises?|throws?|emits?|saves?|writes?|sends?)\b', re.I)
+# A guard can be conditional on the coverage gap itself, even after a list.
+GAP_GUARD = re.compile(rf'(?:时|则|会|将|应当|需要|必须){GUARD_ACTION}')
+CLAUSE_LEAD = re.compile(r'^(?:按|依据|根据|基于|若|如果|当|每)(?=\S)|(?<!超)时(?=\w{2,})')
 # Consume the complete measurement before classifying its surroundings.
 # Keep actions separate: "检查 2 个文件" can describe a business operation.
-PROGRESS_COUNT = re.compile(r'\d+\s*(?:[/／]|(?:out\s+)?of(?:\s+the)?)\s*\d+', re.I)
+PROPORTION = re.compile(r'(?P<part>\d+(?:\.\d+)?)\s*(?:[%％]|(?:[/／]|(?:out\s+)?of(?:\s+the)?)\s*(?P<total>\d+))', re.I)
 REVIEW_MEASURE = re.compile(
     r'(?:(?:其中|另有|(?<!当)前|后|头|大?约为?|近|将近|about|roughly|approximately)\s*)*'
-    rf'(?:{PROGRESS_COUNT.pattern}|\d+|%|[一二两三四五六七八九十百千万]+(?=\s*[个项处份次条]))'
-    r'(?:\s*[个项处份次条])?(?:\s*(?:源?文件|源码|(?:source\s+)?files?\b))?', re.I)
+    r'(?P<amount>\d+|%|[一二两三四五六七八九十百千万]+(?=\s*[个项处份次条]))'
+    r'(?:\s*[个项处份次条])?(?:\s*(?:的\s*)?(?:源?文件|源代码|源码|(?:source\s+)?files?\b))?', re.I)
 # A count and its review state can occur in either order. Match the state
 # as a unit so that the last verb of a tally cannot become a business action.
 TALLY_STATE = re.compile(
@@ -32,7 +49,11 @@ TALLY_STATE = re.compile(
 REVIEW_SUMMARY = re.compile(
     r'(?:完整|全面|全量)?(?:审阅|阅读|核查|审查)(?:工作)?(?:尚未|未|还未|有待|待)(?:开始|完成|补充)|'
     r'(?:this is a )?(?:sample|sampling|partial) review(?: only)?|(?:the )?rest (?:are |is |remain )?(?:pending|unreviewed)', re.I)
-FOLLOW_UP = re.compile(r'(?:功能点?清单|功能细节|说明)?(?:不完整|待(?:进一步)?(?:分析|核实|补充)(?:具体行为)?)')
+# Only a complete scope or completeness disclaimer counts as a follow-up.
+# An action conditioned on that state ("清单不完整时拒绝发布") remains prose.
+FOLLOW_UP = re.compile(
+    r'(?:功能点?清单|功能细节|说明)?(?:可能|或许)?(?:仍然?|尚)?'
+    r'(?:不完整|(?:存在|有)遗漏|待(?:进一步)?(?:分析|核实|补充)(?:具体行为)?)')
 REVIEWED_OBJECT = re.compile(r'(?:筛选|统计|列出|过滤)已审阅的?文件|\b(?:lists?|filters?|counts?) reviewed files?\b', re.I)
 EN_REVIEW_TERMS = re.compile(
     r'\b(?:review(?:ed)?|sampled?|sampling|checked|read|full|all|partial|only|remaining|left|pending|in progress|'
@@ -44,15 +65,17 @@ OBJECT_JOIN = r'(?:以及|和|与|及|或|、)'
 DEPENDENCY_VERB = (r'(?:调用|通过|使用|借助|访问|委托|读取|写入|查询|发送|获取|'
                    r'\b(?:calls?|uses?|invokes?|accesses|reads?|writes?|fetch(?:es)?|sends?)\b)')
 CODE_OPERAND = re.compile(rf'(?:{OBJECT_ACTION}|{OBJECT_JOIN}|{DEPENDENCY_VERB})[ \t*_]*(?=`)', re.I)
+SOURCE_OPERAND = '\ufffb'  # Preserve file identity until the surrounding clause is known.
 BUSINESS_ACTION = re.compile(rf'(?:仅|只)?{OBJECT_ACTION}\s*\ufffc(?:\s*{OBJECT_JOIN}\s*\ufffc)*'
                              r'(?:\s*的?(?:文件|状态|源码|代码))?')
 REVIEW_TERM = re.compile(
     r'(?P<review>抽样|抽查|阅读|审阅|审查|审核|复核|完成[度率]?|补[充齐全]?|核实|完善|待确认|待审[阅查]?|覆盖率)|'
     r'(?P<action>查看|看|读|检查|核对|覆盖|分析|梳理|验证)|'
     r'(?P<progress>本次|此次|这次|目前|其[他它]|其余|剩[余下]|余下|后续|之后|稍后|继续|还剩|还需|尚需|尚有|待处理|'
-    r'仅|只|仍[有缺]?|尚|暂|已经?|未|待|正在|过|完毕|进度)|'
-    r'(?P<scope>全量|少?部分|完整性?|整个|整体|全面|全部|所有|少量|若干|几|全?模块|源文件|源码|源?代码|实现|入口|'
-    r'功能点?(?:清单)?|细节|详情|详细|深入|深度|细致|详尽|内容|说明|(?:主要?|关键|核心)?(?:流程|路径|分支|链路|逻辑))|'
+    r'仅|只|仍[有缺]?|尚|暂|已经?|未能?|待|正在|过|完毕|进度)|'
+    r'(?P<scope>全量|少?部分|完整性?|完全|整个|整体|全面|全部|所有|少量|若干|几|全?模块|源文件|源码|源?代码|实现|'
+    r'细节|详情|详细|深入|深度|细致|详尽|内容|说明|'
+    r'(?:主要?|关键|核心)?(?:业务|异常|边界|失败)?(?:入口|目录|配置|规则|测试(?:用例)?|流程|路径|分支|链路|逻辑|场景|功能点?(?:清单)?))|'
     r'当前|均|工作|再|做|作|进行|通过|了|中|的|本|核心|占比?|约|总数|数|文件|状态|范围|为|个|共计?|合计|总计|[\s/／]+')
 # Link words and particles can surround or separate the review and its scope.
 # Other unmatched text (e.g. the object in “抽样审阅订单”) remains substantive.
@@ -96,8 +119,20 @@ REVIEW_COLUMN = re.compile(r'(?:(?:审阅|阅读|核对)(?:状态|进度|范围|
 STATUS_COLUMN = re.compile(r'状态|status', re.I)
 EMPHASIS = re.compile(r'[*_]+|~~')
 METRIC = re.compile(r'[\d\s.,%％+:/／\-]+(?:个|行|项|个?(?:源?文件|符号|测试)|files?|symbols?|lines?|tests?)?', re.I)
-PERCENT = re.compile(r'\d+(?:\.\d+)?\s*[%％]')
-EMPTY_DESCRIPTION = re.compile(r'(?:暂?无|尚无)(?:说明|描述|内容)?|不适用|待填写|待补充|none|tbd', re.I)
+EMPTY_DESCRIPTION = re.compile(r'(?:暂?无|尚无)(?:说明|描述|内容)?|不适用|待填写|待补充|未确认|待核实具体行为|none|tbd', re.I)
+UNCERTAIN_LABEL = re.compile(r'(待核实|未确认|推断|推测|unknown|unconfirmed|inferred)[ \t]*[:：]', re.I)
+
+
+def uncertainty_label(visible):
+    """Recognize an explicit status field, never a word inside business prose."""
+    for line in visible_text(visible).splitlines():
+        line = re.sub(r'^[ \t>]*(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]*)?', '', line)
+        line = EMPHASIS.sub('', line.lstrip(' \t>#'))
+        if match := UNCERTAIN_LABEL.match(line.lstrip()):
+            return match[1]
+    return None
+
+
 # Match just the start. A comma inside a generic type, dictionary or string
 # must not split parameters, and a return annotation ends before real prose.
 CALL_START = re.compile(r'(?m)(?:(?<!\w)[A-Za-z_$][\w$.:-]*[*_~]*|^)[ \t]*(?P<opening>[(\[<])', re.ASCII)
@@ -355,12 +390,22 @@ def navigation_only(phrase, continuing=False):
     return not re.search(r'\w', remainder)
 
 
+def with_measurements(visible, source, code):
+    """Restore only visible numeric literals, preserving the shared Markdown offsets."""
+    result = list(visible)
+    for a, b in code.values():
+        value = source[a:b].strip()
+        if re.fullmatch(r'\d+(?:\.\d+)?', value) or PROPORTION.fullmatch(value):
+            result[a:b] = source[a:b]
+    return ''.join(result)
+
+
 def progress_clause(phrase, reviewing):
     """Strong progress signals classify the whole clause, including modifiers."""
     action = REVIEW_CONTEXT.search(phrase)
     pending = REVIEW_STATE.search(phrase)
     scoped = REVIEW_SCOPE.search(phrase)
-    measured = PROGRESS_COUNT.search(phrase) or '%' in phrase
+    measured = '%' in phrase
     if REVIEW_SUMMARY.fullmatch(phrase):
         return True
     if reviewing and FOLLOW_UP.fullmatch(phrase):
@@ -382,11 +427,51 @@ def progress_clause(phrase, reviewing):
     return False
 
 
+def check_operation(phrase, reviewing=False):
+    """Require a report marker, review tally or source scope to override a check."""
+    check = CHECK_OPERATION.search(phrase)
+    if not check or CHECK_REPORT.search(phrase[:check.start()]):
+        return False
+    target = phrase[check.end():].strip().removeprefix('过').lstrip()
+    # A restricted tally is still progress, including inline numeric literals.
+    restricted = phrase.startswith(('仅', '只')) or (check.start() == 0 and (reviewing or '%' in target))
+    if restricted and REVIEW_MEASURE.fullmatch(target):
+        return False
+    return (bool(target) and not target.startswith(('了', '完毕')) and not CHECK_SCOPE.fullmatch(target)
+            and not REVIEW_ACTIVITY.search(target))
+
+
+def gap_result(phrase, *, listed=False):
+    """Distinguish a condition on coverage from an action inside the excluded object."""
+    # An explicit colon list is handled at sentence level. For an ordinary
+    # condition, recognize its structure without prescribing the following verb.
+    predicate = (GAP_GUARD if listed else BEHAVIOR).search(phrase)
+    if not predicate and not listed:
+        predicate = CLAUSE_LEAD.search(phrase)
+    if not predicate:
+        return False
+    # “失败时返回错误的分支” names an excluded branch. A possessive in
+    # a real outcome such as “返回用户的默认值” is not a scope marker.
+    _, modifier, noun = phrase[predicate.end():].rpartition('的')
+    term = REVIEW_TERM.match(noun) if modifier else None
+    return not (term and term.lastgroup == 'scope')
+
+
 def review_note(phrase, reviewing=False):
     """Classify complete progress reports, then terse labels and standalone counts."""
-    if REVIEW_NOTE.fullmatch(phrase.replace('%', '').strip()):
+    phrase = PROPORTION.sub('%', phrase)
+    if REVIEW_NOTE.fullmatch(phrase.replace('%', '').strip()) or fixed_scope(phrase, reviewing):
         return True
-    if BEHAVIOR.search(phrase):
+    if GAP_LABEL.fullmatch(phrase):
+        return True
+    if gap := REVIEW_GAP.match(phrase):
+        subject = phrase[gap.end():]
+        # “未覆盖的配置项…” can introduce the subject of an independent
+        # business sentence even when the preceding sentence discussed review.
+        listed = '、' in subject
+        if listed or GAP_SUBJECT.search(subject) or (reviewing and not subject.startswith('的')):
+            return not gap_result(phrase, listed=listed)
+    if BEHAVIOR.search(phrase) or check_operation(phrase, reviewing):
         return False
     if progress_clause(phrase, reviewing):
         return True
@@ -407,7 +492,207 @@ def review_note(phrase, reviewing=False):
     # An adjacent label can identify a scope or tally as review metadata.
     # A number of files can also be an input to an actual operation.
     return ('review' in terms or (reviewing and (count > 0 or bool(terms & {'scope', 'progress'})))
-            or ('action' in terms and ('progress' in terms or '%' in phrase or bool(PROGRESS_COUNT.search(phrase)))))
+            or ('action' in terms and ('progress' in terms or '%' in phrase)))
+
+
+REVIEW_FIELD = re.compile(r'(?:审阅|审查|阅读|复核)(?:状态|范围|进度)?|review(?: (?:status|scope|progress))?', re.I)
+SAMPLED_LABEL = re.compile(r'(?:本次|目前|仅|只|已)*抽样(?:说明)?|sampled(?: only)?', re.I)
+SAMPLED_HINT = re.compile(r'抽样|未完成|部分|\b(?:sampled|sampl(?:e|ing) review|partial(?:ly)?|incomplete)\b', re.I)
+OUTSTANDING_REVIEW = re.compile(
+    r'源?文件\s*(?:尚?未|待)(?:审阅?|阅读|复核)$|'
+    r'\bfiles?\s+(?:unreviewed|not (?:yet )?reviewed)$', re.I)
+UNREVIEWED_NOTICE = re.compile(
+    r'(?:尚|暂|还)?(?:未|待)(?:完成)?(?:实现|源码|代码)?(?:审阅|阅读|审查|复核)(?:整个模块)?|'
+    r'unreviewed|pending review|not (?:yet )?reviewed', re.I)
+COMPLETE_NOTICE = re.compile(
+    r'(?:已登记|已完成|已)?(?:完整|全量|全面)(?:审阅|阅读|审查|复核)(?:范围)?|'
+    r'(?:审阅|阅读|审查|复核)已?完成|(?:full|completed?) review|(?:code )?review (?:is )?completed?', re.I)
+COMPLETE_VALUE = re.compile(r'完整|全量|全部|已?完成|completed?|full', re.I)
+
+
+def review_text(text):
+    """Normalize formatting without losing the numerator or denominator of a tally."""
+    text = EMPHASIS.sub('', text)
+    return re.sub(r'(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])', '', text)
+
+
+def introduces_exclusions(text):
+    return bool(GAP_LIST_LEAD.search(review_text(visible_text(text))))
+
+
+def fixed_scope(phrase, labeled):
+    """Recognize explicit states before interpreting partial-review hints."""
+    if UNREVIEWED_NOTICE.fullmatch(phrase):
+        return 'unreviewed'
+    if COMPLETE_NOTICE.fullmatch(phrase) or (labeled and COMPLETE_VALUE.fullmatch(phrase)):
+        return 'complete'
+    return None
+
+
+def measured_scopes(phrase):
+    """Classify completed work, keeping a zero backlog distinct from zero progress."""
+    for match in PROPORTION.finditer(phrase):
+        done, total = float(match['part']), float(match['total'] or 100)
+        if not total or done > total:
+            continue
+        if done == 0:
+            yield 'unreviewed'
+        elif done == total:
+            yield 'complete'
+        else:
+            yield 'sampled'
+
+
+def notice_progress(phrase, labeled):
+    """Only a review field or a review action gives a measurement its meaning."""
+    outstanding = OUTSTANDING_REVIEW.search(phrase)
+    if not (labeled or outstanding or REVIEW_ACTIVITY.search(phrase)):
+        return
+    if not review_note(phrase, reviewing=True):
+        return
+    measured = REVIEW_MEASURE.search(phrase)
+    if outstanding:
+        # “其他文件尚未审阅” and a positive backlog both imply partial
+        # review. A zero backlog is not a declaration of zero progress.
+        if not measured or measured['amount'].strip('0'):
+            yield 'sampled'
+        return
+    if scopes := tuple(measured_scopes(phrase)):
+        yield from scopes
+        return
+    file_count = measured and REVIEW_SCOPE.search(phrase)
+    if file_count and not measured['amount'].strip('0'):
+        yield 'unreviewed'
+    elif SAMPLED_HINT.search(phrase) or (file_count and re.search(r'仅|只|\bonly\b', phrase, re.I)):
+        yield 'sampled'
+
+
+def notice_scopes(text, *, review_field=False, standalone=True):
+    """Collect all visible declarations, even if the same line contradicts itself."""
+    text = review_text(visible_text(text)).strip(' \t\r#>~+-.。；;')
+    if standalone and SAMPLED_LABEL.fullmatch(text):
+        yield 'sampled'
+        return
+    for sentence in re.split(r'[。；;！？!?]|\.(?=\s|$)', text):
+        fields = re.split(r'[:：]', sentence, maxsplit=1)
+        # "Partial review: 2 of 15 files" declares the scope on the left.
+        # Only a review label can lend context to a short value on the right.
+        labeled = review_field and len(fields) == 1
+        for field in fields:
+            for phrase in re.split(r'[，,()（）]', field):
+                phrase = phrase.strip()
+                if not phrase or NAV_PROMPT.search(phrase):
+                    continue
+                if scope := fixed_scope(phrase, labeled):
+                    yield scope
+                else:
+                    yield from notice_progress(phrase, labeled)
+            labeled = bool(REVIEW_FIELD.fullmatch(field.strip()))
+
+
+def sampled_notice(text, *, review_field=False, standalone=True):
+    return 'sampled' in notice_scopes(text, review_field=review_field, standalone=standalone)
+
+
+def review_scopes(prose, *, tables=None, span=None, stats_columns=None):
+    """Read a document or managed region with the original table coordinates."""
+    if tables is None:
+        tables = {b.start: b.table for b in document_blocks(prose) if b.table}
+    offset, end = span or (0, len(prose))
+    review_columns = set()
+    review_heading = in_stats = False
+    for raw in prose[offset:end].splitlines(keepends=True):
+        layout = tables.get(offset)
+        offset += len(raw)
+        if not layout:
+            if not raw.strip():
+                continue
+            yield from notice_scopes(raw.rstrip('\r\n'), review_field=review_heading)
+            label = review_text(visible_text(raw)).strip(' \t\r\n#>~+-:：')
+            review_heading = bool(REVIEW_FIELD.fullmatch(label))
+            continue
+        review_heading = False
+        cells = [raw[a:b] for a, b in layout.cells]
+        if layout.kind == 'header':
+            labels = tuple(review_text(visible_text(cell)).strip() for cell in cells)
+            in_stats = labels == stats_columns
+            review_columns = {i for i, label in enumerate(labels) if REVIEW_FIELD.fullmatch(label)}
+        elif layout.kind == 'body' and not in_stats:
+            for i, cell in enumerate(cells):
+                yield from notice_scopes(cell, review_field=i in review_columns, standalone=False)
+
+
+def has_sampled_status(prose, *, tables=None):
+    return 'sampled' in review_scopes(prose, tables=tables)
+
+
+def prose_clauses(row, reviewing):
+    """Yield independent phrases and sentence boundaries, preserving review context."""
+    parent_review = enumerating = after_colon = False
+    gap_label = explicit_list = review_sentence = False
+    depth = 0
+    parts = re.split(r'([()（）:：，,。;；！？!?\n]|\.(?![a-zA-Z0-9_]))', row)
+    for index, part in enumerate(parts):
+        # Punctuation inside a scope example belongs to the example. A
+        # predicate following its closing parenthesis remains independent.
+        if depth:
+            if part in ('(', '（'):
+                depth += 1
+            elif part in (')', '）'):
+                depth -= 1
+            continue
+        if part in ('(', '（'):
+            if parent_review:
+                depth = 1
+            continue
+        # The period in an item number belongs to the exclusion list.
+        if explicit_list and part == '.' and re.search(r'(?:^|[\s、])\d+$', parts[index - 1]):
+            continue
+        if len(part) == 1 and part in '。.；;！？!?':
+            parent_review = enumerating = after_colon = False
+            gap_label = explicit_list = review_sentence = False
+            yield None
+            continue
+        # A labeled exclusion enumerates objects through the sentence end,
+        # including verb phrases and comma-separated failure conditions.
+        if explicit_list:
+            continue
+        if part in (':', '：'):
+            explicit_list = gap_label
+            after_colon = enumerating = parent_review
+            continue
+        if part in (',', '，', ')', '）'):
+            parent_review = enumerating
+            gap_label = after_colon = False
+            continue
+        phrase = part.strip(' \t\r\n#*>_`~+[]-').strip()
+        if not phrase:
+            continue
+        if SOURCE_OPERAND in phrase:
+            phrase = phrase.replace(SOURCE_OPERAND, '\ufffc')
+            if review_sentence and BUSINESS_ACTION.fullmatch(phrase):
+                continue
+        # A colon or a gap can govern several comma-separated objects.
+        # Recognize new predicates without enumerating domain nouns.
+        if enumerating:
+            # A review label governs the first object after the colon.
+            if after_colon:
+                after_colon = False
+                if not gap_result(phrase, listed=True):
+                    continue
+            elif not (CLAUSE_LEAD.search(phrase) or BEHAVIOR.search(phrase) or check_operation(phrase, reviewing)
+                      or re.match(DEPENDENCY_VERB, phrase, re.I)):
+                continue
+        gap_label = bool(GAP_LABEL.fullmatch(phrase))
+        metadata = review_note(phrase, reviewing)
+        if metadata and REVIEW_CONTEXT.search(phrase):
+            review_sentence = True
+        # An explicit gap introduces its own review context even when the
+        # author omitted the introductory “已抽样审阅” clause.
+        enumerating = metadata and bool(REVIEW_GAP.match(phrase))
+        parent_review = enumerating or (reviewing and metadata)
+        if not metadata or BUSINESS_ACTION.fullmatch(phrase):
+            yield phrase
 
 
 def explains_row(row, names=None):
@@ -418,29 +703,27 @@ def explains_row(row, names=None):
         row = names.unwrap_entry(row.lstrip(' \t>'))
         row = names.pattern.sub(' ', row)
     # Strip formatting only after binding literal IDs such as _run and __init__.
-    row = EMPHASIS.sub('', row)
-    # Normalize statistics before splitting punctuation (including decimals).
-    # A percentage may accompany a real behavior, so keep the surrounding text.
-    row = PERCENT.sub('%', row)
+    # Normalize both forms before punctuation splitting so a decimal point
+    # cannot split one measurement into two unrelated fragments.
+    row = PROPORTION.sub('%', review_text(row))
     reviewing = bool(REVIEW_CONTEXT.search(row))
     # Carry a navigation prompt across enumerated targets, but never into
     # an earlier action or a new sentence.
-    for sentence in re.split(r'[。.；;！？!?]+', row):
-        navigating = False
-        # Keep enumerated objects (A、B) with the verb governing them.
-        for phrase in re.split(r'[\n，,:：()（）]+', sentence):
-            phrase = phrase.strip(' \t\r#*>_`~-+[]').strip()
-            phrase = re.sub(r'(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])', '', phrase)
-            if EMPTY_DESCRIPTION.fullmatch(phrase):
-                continue
-            # A named code operand distinguishes a real action from an
-            # otherwise bare navigation prompt such as “查看[详情]”.
-            if BUSINESS_ACTION.fullmatch(phrase):
-                return True
-            if navigation_only(phrase, navigating):
-                navigating = navigating or bool(NAV_PROMPT.search(phrase))
-                continue
+    navigating = False
+    for phrase in prose_clauses(row, reviewing):
+        if phrase is None:
             navigating = False
-            if re.search(r'[^\W\d_]', phrase) and not METRIC.fullmatch(phrase) and not review_note(phrase, reviewing):
-                return True
+            continue
+        if EMPTY_DESCRIPTION.fullmatch(phrase):
+            continue
+        # A named code operand distinguishes a real action from an
+        # otherwise bare navigation prompt such as “查看[详情]”.
+        if BUSINESS_ACTION.fullmatch(phrase):
+            return True
+        if navigation_only(phrase, navigating):
+            navigating = navigating or bool(NAV_PROMPT.search(phrase))
+            continue
+        navigating = False
+        if re.search(r'[^\W\d_]', phrase) and not METRIC.fullmatch(phrase):
+            return True
     return False

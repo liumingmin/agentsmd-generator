@@ -60,6 +60,7 @@ class Quality(unittest.TestCase):
         ledger = evidence.capture(self.root, {'claims': [{'id': 'run-success', 'module': module['id'],
             'document': document, 'kind': 'behavior', 'status': 'confirmed', 'capability': 'run',
             'aspect': 'success', 'evidence': [ref]}]}, reports)
+        self.fixture_ledger = ledger
         return reports, mapping, module, ledger
 
     def complete(self, mapping, module, *, strict=False):
@@ -79,10 +80,29 @@ class Quality(unittest.TestCase):
             stream.write('\n## 职责与目录\nsrc/service.py 负责参数检查和结果计算。\n## 主要功能\nrun 对合法输入计算结果，负值触发异常。\n## 依赖与协作\n不调用外部服务，使用 Python 内置算术。\n## 测试与验证\n本次未运行目标测试，仅核对源码。\n')
 
         if strict:
-            mapping['guide_format'] = 'strict-v1'
+            import reviewblocks
+            mapping['guide_format'] = 'strict-v3'
             doc = self.root / module['document']
             doc.write_text(doc.read_text().replace('run 对合法输入计算结果，负值触发异常。',
-                                                   FEATURE_TABLE.replace('../../src/', 'src/')))
+                                                   '\n' + FEATURE_TABLE.replace('../../src/', 'src/') + '\n'))
+
+            for item in mapping['modules']:
+                path = self.root / item['document']
+                leading, *sections = path.read_text().split('\n## ')
+                keys = reviewblocks.required_keys(item, mapping['root_module'])
+                self.assertEqual(len(keys), len(sections))
+                for key, section in zip(keys, sections):
+                    title, _, body = section.partition('\n')
+                    leading += (f'\n## {title}\n<!-- agentsmd:content {key} -->\n'
+                                f'{body.strip()}\n<!-- agentsmd:endcontent -->\n')
+                path.write_text(leading)
+                view = reviewblocks.ReviewDocument(leading)
+                targets = reviewblocks.final_targets(mapping)
+                item['review']['sections'] = {
+                    key: reviewblocks.decision(view, item, key, {}, set(), targets) for key in keys}
+                for claim in self.fixture_ledger['claims']:
+                    if claim['module'] == item['id']:
+                        claim['review_hash'] = reviewblocks.claim_proof(view, item, claim, targets)
 
     def test_visible_citations_must_match_ledger_paths_and_ranges(self):
         reports, mapping, module, ledger = self.fixture()

@@ -1,16 +1,14 @@
 """Publish preview text and evidence together, without refreshing source proofs."""
 import copy
 from pathlib import Path
-from artifacts import file_map, safe_path, report_items
-from citations import validate_visible_citations
+from artifacts import (CheckedFiles, ledger_path, pin_artifact, pin_map, report_items,
+                       require_current_analysis, require_current_selection, safe_path)
 from draft import relocate_links
-from feature_entries import document_prose
-from guidepaths import contained_path, preview_directory, validate_targets
+from guidepaths import BatchPaths, contained_path, preview_directory, validate_targets
 from guidewrites import apply, check_pending, json_bytes
-from markdownlinks import normalize_newlines
-import evidence
 import modules
-from scanpolicy import current_selection, digest
+from reviewblocks import ReviewDocument
+from scanpolicy import digest
 from schemas import mapping_errors, ledger_errors, reproducible_scope_errors, require
 
 
@@ -24,49 +22,41 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
                          'use --delivery sampled only for an explicitly requested partial delivery')
     check_pending(root)
     if Path(mapping['root']).resolve() != root: raise ValueError('module map root mismatch')
-    if mapping.get('delivery', {}).get('scope_confirmed') is not True:
-        raise ValueError('confirm module boundaries before promoting guides')
-    if 'preview' not in mapping or any('final_document' not in m for m in mapping['modules']):
+    require(modules.delivery_errors(mapping['delivery']))
+    if 'preview' not in mapping:
         raise ValueError('preview lacks final target/baseline metadata; regenerate from the reviewed final module map')
-    directory = preview_directory(root, mapping['preview']['directory'])
-    for module in mapping['modules']:
-        if not safe_path(root, module['document']).is_relative_to(directory):
-            raise ValueError(f'{module["id"]}: source document is outside declared preview directory')
-        if Path(module['final_document']).parts[0] == '.agentsmd':
-            raise ValueError('final guide target must be outside the analysis store')
+    from strict_features import FORMAT
+    if mapping.get('guide_format') != FORMAT:
+        raise ValueError(f'legacy preview: rebuild {FORMAT} from the final map with --new-preview')
+    # The shared map validation already required the exact document layout.
+    preview_directory(root, mapping['preview']['directory'])
     validate_targets(root, [m['document'] for m in mapping['modules']])
     validate_targets(root, [m['final_document'] for m in mapping['modules']])
     source_bytes = {m['document']: safe_path(root, m['document']).read_bytes() for m in mapping['modules']}
-    if not reports or current_selection(root, reports[0].get('scope'))['scope'] != reports[0].get('scope'):
-        raise ValueError('analysis selection is stale; reanalyze and reconcile the preview before promotion')
-    for path, file in file_map(reports).items():
-        if file.get('content_hash') and digest(safe_path(root, path).read_bytes()) != file['content_hash']:
-            raise ValueError(f'{path}: source index stale; reanalyze before promotion')
+    checked = CheckedFiles(root)
+    preview = checked.batch(source_bytes)
+    require_current_analysis(root, reports, 'promotion', texts=preview)
     # Check captured prose/citations/live source before changing any link or hash.
     complete = delivery == 'complete'
-    confirmed_ids = evidence.confirmed_ids(ledger)
-    errors, _ = modules.check(root, mapping, reports, require_reviewed=complete, confirmed_ids=confirmed_ids, ledger=ledger)
-    errs, _ = evidence.check(root, ledger, mapping, reports, require_modules=complete)
-    errors.extend(errs)
+    errors, _ = modules.check(root, mapping, reports, require_reviewed=complete, ledger=ledger,
+                              include_evidence=True, texts=preview)
     if complete:
         for i, report in enumerate(reports):
             errors.extend(reproducible_scope_errors(report.get('scope'), f'reports[{i}].scope'))
     require(errors)
     from verify import validate
     named_reports = report_items(root, reports)
-    errs, _, _ = validate(root, named_reports, list(source_bytes), check_sections=False,
-                          texts={path: normalize_newlines(raw.decode('utf-8')) for path, raw in source_bytes.items()})
+    errs, _, _ = validate(root, named_reports, list(source_bytes), check_sections=False, structured=True, texts=preview)
     errors.extend(errs)
     require(errors)
     source_to_final = {m['document']: m['final_document'] for m in mapping['modules']}
+    relocation = BatchPaths(root, source_to_final)
     output, captured = copy.deepcopy(mapping), copy.deepcopy(ledger)
     baseline = {m['final_document']: m['final_document_hash'] for m in mapping['modules']}
     baseline.update({'.agentsmd/' + name: hashed for name, hashed in mapping['preview']['artifact_hashes'].items()
                      if name in ('modules.json', 'evidence.json')})
     dependencies = dict(inputs or {})
-    writes, final_texts, parsed, views = {}, {}, {}, {}
-    names = evidence.capability_names(output)
-    final_claims = {c['id']: dict(c, document=source_to_final[c['document']]) for c in captured['claims']}
+    writes, parsed = {}, {}
     for module in output['modules']:
         source, final = module['document'], module['final_document']
         source_path = safe_path(root, source)
@@ -75,35 +65,33 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
         dependencies[source_path] = original
         # Keep the author's line endings on disk. Validate the same logical
         # text that capture and verify will read after publication.
-        relocated = relocate_links(root, original.decode('utf-8'), source, final, source_to_final)
+        relocated = relocate_links(root, original.decode('utf-8'), source, final, relocation)
         writes[final] = relocated.encode('utf-8')
-        text = final_texts[final] = normalize_newlines(relocated)
         module['document'] = final
-        partial = not complete and module.get('review', {}).get('scope') != 'complete'
-        require(modules.document_sections(module, output['root_module'], text, confirmed_ids,
-                                          root=root, strict=True, claims=final_claims, partial=partial))
-        view = document_prose(text, names.get(module['id']))
-        parsed[final] = evidence.parse_blocks(text, final, markers=view.active)
-        views[final] = evidence.claim_sections(view)
+        parsed[final] = ReviewDocument(relocated).claim_statements()
         del module['final_document'], module['final_document_hash']
     del output['preview']
     for claim in captured['claims']:
         final = source_to_final[claim['document']]
+        if claim['id'] not in parsed[final]:
+            raise ValueError(f"{final}: missing relocated claim {claim['id']}")
         statement = parsed[final][claim['id']]
-        section = views[final][claim['id']]
-        require(validate_visible_citations(root, final, section.links, section.prose, claim['evidence'],
-                                           confirmed=claim['status'] == 'confirmed',
-                                           names=names.get(claim['module']), tables=section.tables,
-                                           declarations=section.declarations,
-                                           expected_capability=claim.get('capability')))
         claim['document'], claim['statement'], claim['statement_hash'] = final, statement, digest(statement)
         # Source/snippet/symbol hashes, claim status and review/test records stay intact.
-    # Verify the relocated documents before writing. Links to planned guides are
-    # checked against this batch, so new final targets need not exist yet.
-    errors, _, _ = validate(root, named_reports, list(final_texts), texts=final_texts, check_sections=False)
-    require(errors)
+    # Freeze the entire batch before checking it. Evidence and line anchors can
+    # also point to another guide or to one of the two JSON artifacts.
     writes['.agentsmd/modules.json'] = json_bytes(output)
     writes['.agentsmd/evidence.json'] = json_bytes(captured)
+    proposed = checked.batch(writes)
+    errors, _ = modules.check(root, output, reports, require_reviewed=complete, ledger=captured,
+                              include_evidence=True, texts=proposed)
+    require(errors)
+    errors, _, _ = validate(root, named_reports, list(source_to_final.values()), texts=proposed,
+                            check_sections=False, structured=True)
+    require(errors)
+    # A valid older confirmation may have been withdrawn in this session.
+    pin_map(root, mapping, dependencies)
+    pin_artifact(ledger_path(root, mapping), ledger, dependencies, ledger_errors, 'preview evidence')
     originals = {}
     for relative, desired in writes.items():
         path = contained_path(root, relative)
@@ -111,5 +99,11 @@ def promote(root, mapping, ledger, reports, inputs=None, after_replace=None, del
         if (digest(actual) if actual is not None else None) != baseline[relative] and actual != desired:
             raise ValueError(f'promotion target changed since preview: {relative}; reconcile changes before regenerating the baseline')
         originals[relative] = actual
-    apply(root, writes, originals, after_replace=after_replace, dependencies=dependencies)
+
+    def recheck():
+        # A newly selected file has no previous content fingerprint.
+        require_current_selection(root, reports, 'promotion')
+        checked.recheck()
+
+    apply(root, writes, originals, after_replace=after_replace, dependencies=dependencies, before_replace=recheck)
     return output, captured

@@ -96,12 +96,14 @@ class Reliability(unittest.TestCase):
     def test_custom_nested_and_english_sections_can_pass_without_fixed_titles(self):
         case, reports, mapping, module, ledger = self.fixture(strict=True)
         (case.root / 'AGENTS.md').write_text(f'[src]({module["document"]})\n' +
-            '## 使用场景\n<!-- agentsmd:section purpose -->\n面向本地计算调用者。\n' +
-            '## 内部设计\n<!-- agentsmd:section architecture -->\n### 参数流\n校验参数后返回计算结果。\n' +
-            '## 开始使用\n<!-- agentsmd:section commands -->\n无构建步骤；使用 Python 调用，目标测试未运行。\n')
+            '## 使用场景\n<!-- agentsmd:content purpose -->\n面向本地计算调用者。\n<!-- agentsmd:endcontent -->\n' +
+            '## 内部设计\n<!-- agentsmd:content architecture -->\n### 参数流\n校验参数后返回计算结果。\n<!-- agentsmd:endcontent -->\n' +
+            '## 开始使用\n<!-- agentsmd:content commands -->\n无构建步骤；使用 Python 调用，目标测试未运行。\n<!-- agentsmd:endcontent -->\n')
         # Regeneration must recognize custom sections and avoid adding scaffolding.
         draft.generate(case.root, mapping, reports, ledger, write=True)
         self.assertNotIn('agentsmd:placeholder', (case.root / 'AGENTS.md').read_text())
+        from review import confirm_sections
+        mapping = confirm_sections(case.root, mapping, reports, '.', ['purpose', 'architecture', 'commands'])
         self.save(case, reports, mapping, ledger)
         result = self.cli(case, 'verify.py', '--require-reviewed', '--strict', '--json')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

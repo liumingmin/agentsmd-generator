@@ -9,12 +9,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import artifacts
 import completeness
 import evidence
+import explanation
 import markdownlinks
+import reviewstate
 import test_publication
 from test_quality import FEATURE_TABLE as FEATURE, FEATURE_DESCRIPTION
 
 
 PROGRESS = (
+    '已抽样审阅，未覆盖缓存超时和并发重试。', '抽样审阅，未覆盖业务规则及超时重试。',
+    '已抽样检查 2 个文件。', '仅抽样检查了两个目录。', '仅抽样检查过两个文件。', 'Review scope: unreviewed.',
+    '只检查 2 个文件。', '仅检查部分文件。',
+    '已抽样审阅，未覆盖所有业务逻辑及异常处理。', '抽样审阅，尚未覆盖限流策略及事务回滚。',
+    '仅做抽样审阅。仍未覆盖缓存失效和并发重试。', '抽样审阅：2/15 个文件。', 'Partial review: 2 of 15 files.',
+    '已抽样审阅，未覆盖全部核心业务逻辑。', '已抽样审阅，未覆盖所有业务逻辑及异常分支。',
+    '抽样审阅了部分入口和测试。', '仅做了抽样审阅，功能清单可能存在遗漏。',
+    '抽样审阅了部分入口、测试和配置，未覆盖全部业务规则。',
+    '审阅范围：抽样（2/15 个文件）。', 'Review status: sampled (2/15 files).',
+    '已抽样审阅，未覆盖所有业务逻辑。', '本模块仅做了抽样审阅，功能清单可能不完整。',
+    '仅抽样复核，尚未覆盖全部业务分支。', '抽样审阅。功能点清单可能仍不完整。',
     '仅抽样审阅，功能点清单不完整。', '抽样审阅，待进一步分析。', '仅完成抽样审阅，功能细节待进一步核实。',
     '抽样审阅 2/15；待补充具体行为。', 'This is a partial review.',
     '已审阅 2/15 个文件，剩余 13 个文件未审。',
@@ -103,6 +116,10 @@ class FeatureEntries(unittest.TestCase):
                 self.assert_content('功能 | 状态\n---|---\nrun | ' + status, False)
                 self.assert_content('- run ' + status + ' ' + ACTION, True)
         for action in ('已审阅 2/15 个文件，校验输入并返回结果。', '按采样率筛选请求并上报命中记录。',
+                       '抽样审阅了部分入口和测试，校验参数并返回结果。', '抽样审阅订单并保存结果。',
+                       '已抽样审阅，未覆盖全部核心业务逻辑时拒绝发布。',
+                       '已抽样审阅，未覆盖所有业务逻辑时提示用户。', '抽样审阅，功能清单不完整时拒绝发布。',
+                       '按抽样率筛选请求并上报命中记录。', '抽样审阅，未覆盖所有业务逻辑，校验输入。',
                        '审阅订单并保存结果。', 'Only 2 files reviewed. Returns the sum.',
                        '检查 2 个文件。', '审阅完成后，发送通知。', '抽样审阅文件并输出差异。',
                        '清理剩余文件。', '为未完成的模块分配 ID。', '筛选待核查的文件。',
@@ -111,6 +128,192 @@ class FeatureEntries(unittest.TestCase):
                        '采样结果按时间分组。', '标记待核查的订单。'):
             with self.subTest(action=action):
                 self.assert_content('- run ' + action, True)
+
+    def test_sampled_labels_retain_their_field_context(self):
+        for note in ('审阅范围：抽样（2/15 个文件）。', 'Review status: sampled (2/15 files).',
+                     '抽样审阅：2/15 个文件。', 'Partial review: 2 of 15 files.', '**Sampled review**: 2 of 15 files.',
+                     '已抽样检查 2 个文件。', '仅抽样检查了两个目录。', '只抽样分析了几个核心文件。',
+                     '## 审阅状态\n\n仅抽样检查了两个目录。', '抽样审阅了部分入口和测试。',
+                     '## 审阅状态\n\n未完成。', 'Review scope:\n\nPartial.',
+                     '**审阅范围**：**抽样**（约 13.3%）。', '抽样审阅，未完成整个模块。'):
+            with self.subTest(note=note):
+                self.assertTrue(explanation.has_sampled_status(note))
+                self.assertFalse(explanation.explains_row(note))
+        for business in ('订单状态：未完成。', '返回状态：未完成，则重试。', 'Result: partial.',
+                         '任务状态，未完成。', '抽样审阅订单并保存结果。', '按抽样率筛选请求。',
+                         '详见抽样审阅。', '请参阅抽样审阅。', '尚未完成实现阅读。',
+                         '这批任务未完成审核。', '## 审阅状态\n\n订单状态：未完成。',
+                         '| 审阅状态 | 订单状态 |\n|---|---|\n| 完整 | 未完成 |',
+                         '| 订单状态 | 范围 |\n|---|---|\n| 未完成 | src |'):
+            with self.subTest(business=business):
+                self.assertFalse(explanation.has_sampled_status(business))
+
+    def test_navigation_scopes_share_the_generated_status_vocabulary(self):
+        for scope, notice in reviewstate.REVIEW_NOTES.items():
+            with self.subTest(scope=scope):
+                self.assertEqual(set(explanation.review_scopes('**' + notice + '**')), {scope})
+        for notice in ('Review status: full.', '审阅范围：完整。', 'Review complete.', '已完成全量审阅。'):
+            with self.subTest(notice=notice):
+                self.assertEqual(set(explanation.review_scopes(notice)), {'complete'})
+                self.assertFalse(explanation.explains_row(notice))
+        self.assertEqual(set(explanation.review_scopes('审阅状态：抽样。Review complete.')), {'sampled', 'complete'})
+
+    def test_outstanding_file_counts_are_review_progress(self):
+        for note in ('剩余 13 个文件未审。', '审阅进度：还有 2 个文件未审阅。', '13 files unreviewed.'):
+            with self.subTest(note=note):
+                self.assertTrue(explanation.has_sampled_status(note))
+                self.assertFalse(explanation.explains_row(note))
+        for text in ('剩余 0 个文件未审。', '0 files unreviewed.', '剩余 13 个文件未上传。',
+                     '返回 13 个未审订单。', '已审阅 13 个文件。', '列出未审阅的文件。'):
+            with self.subTest(text=text):
+                self.assertFalse(explanation.has_sampled_status(text))
+
+    def test_review_details_inherit_their_parent_clause(self):
+        for gap in ('未覆盖所有业务逻辑及异常处理（包括事务回滚）',
+                    '未覆盖以下内容：写入、回滚和清理', '未覆盖：校验输入，缓存失效，事务回滚',
+                    '未覆盖以下内容：异常处理、缓存失效、事务回滚',
+                    '尚未覆盖：限流策略、并发重试（超时、缓存失效）',
+                    '未覆盖以下内容: 缓存失效, 并发重试, 事务回滚',
+                    '仍未覆盖事务处理（包括写入、回滚（超时，连接中断））'):
+            with self.subTest(gap=gap):
+                note = '已抽样审阅，' + gap
+                self.assert_content('- run ' + note + '。', False)
+                self.assert_content('- run ' + note + '。' + ACTION, True)
+                for suffix in ('，' + ACTION, '，校验输入。', '时拒绝发布。'):
+                    self.assert_content('- run ' + note + suffix, '：' not in gap and ':' not in gap)
+        for note in ('抽样审阅（异常处理、缓存失效、事务回滚）。', '审阅范围：抽样（缓存失效和并发重试）。',
+                     '已抽样审阅，未覆盖异常处理，缓存失效，事务回滚。'):
+            self.assert_content('- run ' + note, False)
+            self.assert_content('- run ' + note + ACTION, True)
+        for action in ('未覆盖所有业务逻辑，校验输入。', '未覆盖配置（本地和远端）时提示用户。',
+                       '已审阅 2/15 个文件，按以下规则处理：校验请求，返回结果。'):
+            self.assert_content('- run 已抽样审阅，' + action, True)
+
+    def test_sampling_fraction_and_percentage_have_the_same_role(self):
+        for rate in ('10%', '10％', '1/10', '1 ／ 10', '1 of 10'):
+            with self.subTest(rate=rate):
+                action = f'每分钟抽样检查 {rate} 的上传文件。'
+                self.assert_content('- run ' + action, True)
+                self.assert_content('- run 已抽样审阅，' + action, True)
+                self.assertFalse(explanation.has_sampled_status(action))
+                report = f'已抽样检查 {rate} 的源文件。'
+                self.assert_content('- run ' + report, False)
+                self.assertTrue(explanation.has_sampled_status(report))
+
+    def test_scoped_progress_and_independent_predicates(self):
+        for note in ('已抽样审阅，仅检查 2/15 的源文件。', '仅抽样核查 10% 的源码。',
+                     '仅抽样检查 2/15 的源文件。', '抽样审阅，检查 2 个文件。',
+                     '未覆盖以下内容：请求校验、失败后回滚。', '未覆盖校验失败时返回错误的分支。',
+                     '已抽样审阅，未覆盖校验失败时返回错误的分支。',
+                     '已抽样审阅，未覆盖以下内容：请求校验、失败后回滚。',
+                     '抽样审阅，未覆盖：校验输入、写入缓存并返回结果。',
+                     '已抽样审阅，未覆盖失败后回滚事务的逻辑。'):
+            with self.subTest(note=note):
+                self.assert_content('- run ' + note, False)
+                self.assert_content('- run ' + note + ACTION, True)
+        self.assert_content('- run 已抽样审阅，未覆盖条件时返回用户的默认值。', True)
+        self.assert_content('- run 未覆盖配置（本地和远端）时提示用户。', True)
+        for action in ('按用户 ID 去重。', '按请求类型分组。', '路径无效时重试。', '根据租户隔离数据。',
+                       '每分钟抽样检查 1/10 的上传文件。'):
+            with self.subTest(action=action):
+                self.assert_content('- run 已抽样审阅，未覆盖缓存逻辑，' + action, True)
+                self.assert_content('- run 已抽样审阅，未覆盖以下内容：请求校验、失败后回滚，' + action, False)
+                self.assert_content('- run 已抽样审阅，未覆盖以下内容：请求校验、失败后回滚。' + action, True)
+
+    def test_review_literals_and_scoped_enumerations(self):
+        for detail in ('已抽样审阅，仅检查 `2/15` 的源文件。', '仅抽样检查 `10%` 的源文件。',
+                       '已抽样审阅，仅检查 `2` 个源文件。', '已抽样审阅，未覆盖以下内容：请求校验，失败后回滚。',
+                       '已抽样审阅，未覆盖以下内容：失败时拒绝请求。', '未覆盖：请求校验, 失败后回滚。',
+                       '未覆盖请求校验、失败后回滚。', '已抽样审阅，未覆盖以下内容：v1.2 接口，失败后回滚。',
+                       '`2/15`', '`校验请求后返回结果`'):
+            with self.subTest(detail=detail):
+                self.assert_content('- run ' + detail, False)
+                self.assert_content('- run ' + detail + '；' + ACTION, True)
+        for operation in ('未覆盖的配置项沿用上级配置。', '未覆盖配置时使用默认值。',
+                          '已抽样审阅。未覆盖的配置项沿用上级配置。', '已抽样审阅，未覆盖配置时使用默认值。',
+                          '未覆盖全部配置时使用默认值。', '每分钟抽样检查 `10%` 的上传文件。',
+                          '未覆盖缓存逻辑，按用户 ID 去重。'):
+            with self.subTest(operation=operation):
+                self.assert_content('- run ' + operation, True)
+
+    def test_review_list_numbers_and_source_paths_do_not_supply_behavior(self):
+        for note in ('已抽样审阅，未覆盖的分支：失败时拒绝请求。',
+                     '未覆盖的场景：1. 校验请求，2. 失败时回滚。',
+                     '未覆盖以下内容: 1. 校验请求, 2. 失败时回滚。',
+                     '未覆盖以下内容：1.校验请求，2.失败时回滚。',
+                     '未覆盖以下内容：1. 校验请求 2. 失败时回滚。',
+                     '已抽样审阅，仅检查 `src/service.py`。',
+                     '已抽样审阅，仅检查 `src/service.py:L1-L3`。',
+                     '已抽样审阅，核对 `id.go` 和 `id_test.go`。'):
+            with self.subTest(note=note):
+                self.assert_content('- run ' + note, False)
+                self.assert_content('- run ' + note + ACTION, True)
+        for action in ('仅检查 `src/service.py`。', '已抽样审阅，仅查看 `job_id` 的状态。',
+                       '已抽样审阅。检查 `src/service.py`。',
+                       '已抽样审阅，仅检查 `src/service.py` 并返回检查结果。',
+                       '已抽样审阅，未覆盖的配置项沿用上级配置。'):
+            with self.subTest(action=action):
+                self.assert_content('- run ' + action, True)
+
+    def test_excluded_markdown_list_ends_with_its_own_group(self):
+        for body in ('未覆盖以下内容：\n1. 校验输入。\n2. 返回结果。',
+                     '未覆盖内容：\n---\n1. 校验请求。\n2. 拒绝非法输入。',
+                     '### 未覆盖的分支：\n\n- 请求失败时回滚。',
+                     '已抽样审阅，**未覆盖的分支：**\n\n- 失败时拒绝请求。\n\n- 写入缓存。',
+                     '未覆盖：\n- 请求处理\n  - 校验参数。\n  - 返回结果。\n- 失败后回滚。',
+                     '- 未覆盖以下内容：\n  1. 请求处理\n     失败时返回错误。\n  2. 提交事务。',
+                     '> 未覆盖的分支：\n>\n> - 请求校验\n> - 回滚事务。'):
+            with self.subTest(body=body):
+                self.assertFalse(completeness.has_explanation(body))
+                self.assertTrue(completeness.has_explanation(body + '\n\n' + ACTION))
+        for body in ('- 未覆盖以下内容：\n  - 失败后回滚。\n- ' + ACTION,
+                     '未覆盖的分支：\n- 失败后回滚。\n\n## 已确认\n\n- ' + ACTION,
+                     '未覆盖：\n1. 失败后回滚。\n\n- ' + ACTION,
+                     '未覆盖的配置项沿用上级配置。\n\n- ' + ACTION,
+                     '校验输入并返回结果。未覆盖：\n- 失败后回滚。'):
+            with self.subTest(body=body):
+                self.assertTrue(completeness.has_explanation(body))
+
+    def test_excluded_list_keeps_links_but_cannot_supply_claim_navigation(self):
+        text = '未覆盖：\n- [未核实](#unknown) [实现](file.py#L1)\n\n[已核实](#known)'
+        view = completeness.document_prose(text)
+        self.assertEqual([link.target for link in view.links], ['#unknown', 'file.py#L1', '#known'])
+        self.assertEqual([target for _, _, target, _ in view.anchors], ['known'])
+        self.assertEqual(len(view.named), len(text))
+        self.assertFalse(completeness.has_explanation(text))
+
+    def test_review_measurements_have_three_distinct_states(self):
+        for value, expected in [('0/15', 'unreviewed'), ('0%', 'unreviewed'), ('0.0％', 'unreviewed'),
+                                ('2/15', 'sampled'), ('13.3%', 'sampled'), ('15/15', 'complete'),
+                                ('100%', 'complete'), ('15 of 15', 'complete')]:
+            for notice in (f'审阅进度：{value}。', f'已审阅 {value} 个文件。',
+                           f'| 审阅进度 | 模块 |\n|---|---|\n| {value} | src |'):
+                with self.subTest(notice=notice):
+                    self.assertEqual(set(explanation.review_scopes(notice)), {expected})
+            self.assertEqual(list(explanation.review_scopes(f'每分钟抽样检查 {value} 的上传文件。')), [])
+        for note in ('本次只审阅了 2 个文件，其他文件尚未审阅。', '已审阅入口文件，其余文件未审。',
+                     '仅审阅了两个文件。'):
+            with self.subTest(note=note):
+                self.assertEqual(set(explanation.review_scopes(note)), {'sampled'})
+        for notice in ('尚未审阅整个模块。', '已审阅 0 个文件。'):
+            self.assertEqual(set(explanation.review_scopes(notice)), {'unreviewed'})
+        for action in ('上传进度：0%。', '剩余 0 个文件未审。', '列出尚未审阅的文件。', '剩余文件已审阅。'):
+            self.assertFalse(explanation.has_sampled_status(action))
+
+    def test_sampling_operations_are_behavior_even_next_to_a_review_notice(self):
+        for operation in ('按比例抽样检查上传文件的完整性。', '每分钟抽样检查上传文件的校验和。',
+                          '按作业类型抽样检查上传文件。', '任务完成后抽样检查上传文件。',
+                          '抽样检查源文件的完整性。', '按比例抽样检查过期文件。',
+                          '每分钟抽样检查上传的源文件。', '以固定比例抽样检查部分上传文件。',
+                          '抽样检查上传文件的签名。', '仅验证配置文件。', '只检查目录。', '只验证业务规则。',
+                          '抽样检查文件完整性。', '每隔 5 分钟抽样检查 10% 的文件。',
+                          '未覆盖所有业务逻辑及异常处理时拒绝发布。', '未覆盖配置文件时提示用户。',
+                          '未覆盖业务异常会拒绝放行。', '未覆盖业务异常后拒绝放行。'):
+            with self.subTest(operation=operation):
+                self.assertFalse(explanation.has_sampled_status(operation))
+                self.assert_content('- run ' + operation, True)
+                self.assert_content('- run 已抽样审阅，' + operation, True)
+        self.assert_content('- run 已抽样审阅，未覆盖全部业务逻辑及异常处理，校验输入并返回结果。', True)
 
     def test_signatures_are_not_prose_and_leave_real_text_intact(self):
         for signature in SIGNATURES:
@@ -366,7 +569,12 @@ class PublicationChecks(unittest.TestCase):
         self.doc.write_text(text)
         directory = self.doc.parent
         before = self.helper.final_bytes(self.case, self.mapping)
-        ledger = evidence.capture(self.case.root, self.captured, self.reports)
+        ids = [] if failure else [claim['id'] for claim in self.captured['claims']]
+        ledger = evidence.capture(self.case.root, self.captured, self.reports, mapping=self.preview, confirm=ids)
+        if not failure:
+            from review import confirm_sections
+            reviewed = confirm_sections(self.case.root, self.preview, self.reports, 'src', ['behavior'], ledger=ledger)
+            artifacts.write_json(directory / 'modules.draft.json', reviewed)
         artifacts.write_json(directory / 'evidence.draft.json', ledger)
         args = ('--delivery', 'complete', '--strict', '--json')
         for script, flags in [('verify.py', ('--modules', str(directory / 'modules.draft.json'), *args)),
@@ -392,7 +600,7 @@ class PublicationChecks(unittest.TestCase):
             with self.subTest(body=body):
                 self.verify(self.original.replace(FEATURE, body), 'for capability run')
                 self.verify(self.original.replace(self.claim['statement'].splitlines()[0], body + '\n'),
-                            'confirmed claim needs a visible explanation')
+                            'claim confirmation')
         self.verify(self.original.replace(FEATURE_DESCRIPTION, ACTION))
 
     def two_capabilities(self):
@@ -423,7 +631,7 @@ class PublicationChecks(unittest.TestCase):
             with self.subTest(body=body):
                 self.verify(self.original.replace(FEATURE, body), 'for capability run')
                 self.verify(self.original.replace(self.claim['statement'].splitlines()[0], body + '\n'),
-                            'confirmed claim needs a visible explanation')
+                            'claim confirmation')
         self.verify(self.original.replace(FEATURE_DESCRIPTION, 'run[T any](v T) T ' + ACTION))
 
     def test_dependency_and_claim_identity_are_checked_before_writing(self):
@@ -433,7 +641,7 @@ class PublicationChecks(unittest.TestCase):
         text = text.replace(FEATURE, FEATURE + '\n' + BATCH_ROW + '\n\n' + other)
         for value in ('batch-run', 'unknown-id'):
             table = f'ID | 功能 | 说明\n---|---|---\n{value} | 列表 | 遍历并返回结果。\n'
-            self.verify(text.replace(self.claim['statement'].splitlines()[0], table), 'capability mismatch')
+            self.verify(text.replace(self.claim['statement'].splitlines()[0], table), 'claim confirmation')
         self.verify(text)
 
     def test_linked_claim_checks_structural_labels_and_supporting_tables(self):
@@ -445,7 +653,7 @@ class PublicationChecks(unittest.TestCase):
         for label in ('**batch-run：**', '### batch-run\n', '[批量计算（batch-run）](#单项入口)'):
             with self.subTest(label=label):
                 self.verify(source.replace(self.claim['statement'].splitlines()[0], label + '逐项计算并返回列表。'),
-                            'capability mismatch')
+                            'claim confirmation')
         body = ('**run：** 校验输入。\n\n### 依赖清单\n\nID | 用途\n---|---\nvalidator | 校验非负数。\n\n'
                 '### 统计\n\n分类 | ID | 文件数 | 说明\n---|---|---|---\n接口 | api | 1 | 校验请求。\n')
         self.verify(source.replace(self.claim['statement'].splitlines()[0], body))

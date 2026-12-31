@@ -1,13 +1,15 @@
-"""Check section coverage, claim ownership and unfinished generated scaffolding."""
+"""Compatibility reader for unversioned, strict-v1 and strict-v2 guide prose."""
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
-from explanation import SECTIONS, explains_row
+from claimids import capability_claims
+from explanation import SECTIONS, explains_row, uncertainty_label
 from explanation import review_note as review_note  # Compatibility for existing script imports.
 from feature_entries import authored_rows as authored_rows
 from feature_entries import CapabilityNames, document_prose, feature_entries, has_explanation
-from markdownlinks import TableRow, active_mask, blank, parse_document
+from markdownlinks import TableRow, active_mask, blank, normalize_newlines, parse_document
+from reviewstate import TEST_STATUSES, test_prompt
 
 
 # Exact legacy prompts, not general words such as TODO/unknown/待核实.
@@ -17,6 +19,8 @@ LEGACY = ('待核实：根据关键实现补充流程。', '待核实：记录�
           '待核实：根据具体能力说明触发、处理和结果。',
           '尚未登记的主要能力', '以下仅为阅读候选，不表示已确认。')
 MARKER = re.compile(r'<!--\s*agentsmd:(?:placeholder\b|endplaceholder\b|draft-claim\b)[^>]*-->')
+PLACEHOLDER_BLOCK = re.compile(r'<!--\s*agentsmd:placeholder\b[^>]*-->.*?<!--\s*agentsmd:endplaceholder\s*-->', re.S)
+TEST_METADATA = re.compile(r'^[ \t]*(?:' + '|'.join(TEST_STATUSES) + r')[ \t]*(?:；.*)?$', re.M)
 
 
 def without_navigation(text):
@@ -42,13 +46,15 @@ def has_section(text, key):
     return key in section_keys(text)
 
 
-def index_claims(active, prose, confirmed_ids, names, owners):
+def index_claims(active, prose, confirmed_ids, names, owners, *, blocks=None):
     """Assign a whole claim to the deepest section containing both markers."""
     from evidence import BLOCK
     ids, parents = {}, []
     entries, anchors = list(prose.named), []
     heading = anchor = 0
-    for match in BLOCK.finditer(active):
+    if blocks is None:
+        blocks = BLOCK.finditer(active)
+    for match in blocks:
         # Even an unconfirmed claim cannot independently describe another
         # capability through a dependency or link in one of its subsections.
         blank(entries, *match.span())
@@ -134,15 +140,68 @@ def described_capabilities(section, capabilities, names, heading):
     return described, targets
 
 
-def capability_claims(capability):
-    ids = set(capability.get('claims', []))
-    for aspect in capability.get('aspects', {}).values():
-        if aspect.get('status') == 'covered':
-            ids.update(aspect.get('claims', []))
-    return ids
+def reviewed_content(prose, names, text, test_record, *, confirmed_ids=None, feature_table=None):
+    """Isolate independent prose, whole eligible claims and strict table cells once."""
+    from evidence import BLOCK
+    body = list(prose.narrative)
+    # Use the parsed markers so code examples cannot open or close a region.
+    for match in PLACEHOLDER_BLOCK.finditer(prose.active):
+        blank(body, *match.span())
+    # Match the original text of multiline/Markdown reasons before masking
+    # inline code and links. The status line may also predate a test rerun.
+    prompt = normalize_newlines(test_prompt(test_record or {}))
+    for pattern in (re.compile(re.escape(prompt)), TEST_METADATA):
+        for match in pattern.finditer(text):
+            blank(body, *match.span())
+    # Removing only the markers leaves the same automatic writing prompts.
+    for prompt in LEGACY:
+        for match in re.finditer(re.escape(prompt), prose.narrative):
+            blank(body, *match.span())
+    # Keep any independent lines before a status field. Its continuation
+    # belongs to that field until the end of the Markdown paragraph.
+    for a, b in prose.paragraphs:
+        for line in prose.status[a:b].splitlines(keepends=True):
+            if uncertainty_label(line):
+                blank(body, a, b)
+                break
+            a += len(line)
+    for pos, row in prose.tables.items():
+        if row.kind == 'body':
+            for a, b in row.cells:
+                if uncertainty_label(prose.status[pos + a:pos + b]):
+                    blank(body, pos + a, pos + b)
+    described = False
+    if feature_table:
+        # A valid cell inside a generated placeholder still supplies no content.
+        described = not feature_table.errors and any(
+            explains_row(''.join(body[a:b]), names) for a, b in feature_table.descriptions)
+        for span in feature_table.spans:
+            blank(body, *span)
+    # Claim-local headings end siblings but never declare required sections.
+    # Use source spans even when inline code hides the entire Setext title.
+    blocks = list(BLOCK.finditer(prose.active))
+    outline, headings = list(prose.active), list(prose.headings)
+    i = 0
+    for match in blocks:
+        blank(outline, *match.span())
+        while i < len(headings) and headings[i][0].start < match.end():
+            heading, _ = headings[i]
+            if heading.end > match.start():
+                headings[i] = (heading, '')
+            i += 1
+    view = replace(prose, named=''.join(body), anchors=[], headings=headings)
+    claims, independent, _ = index_claims(prose.active, view, confirmed_ids or frozenset(), names, {}, blocks=blocks)
+    return replace(view, active=''.join(outline), narrative=independent, named=independent), claims, described
 
 
-def section_errors(text, root=False, confirmed_ids=None, capabilities=(), *, strict_table=None):
+def has_reviewed_content(prose, names, text, test_record, *, confirmed_ids=None, feature_table=None):
+    reviewed, claims, described = reviewed_content(prose, names, text, test_record,
+                                                   confirmed_ids=confirmed_ids, feature_table=feature_table)
+    return bool(claims) or described or has_explanation(reviewed.narrative, names, tables=reviewed.tables)
+
+
+def section_errors(text, root=False, confirmed_ids=None, capabilities=(), *, strict_table=None, sampled=False,
+                   test_record=None, strict_v2=False):
     """Check for authored explanations, never claim to validate their semantics."""
     # Navigation and tables generated from indexes cannot stand in for prose.
     text = without_navigation(text)
@@ -150,17 +209,29 @@ def section_errors(text, root=False, confirmed_ids=None, capabilities=(), *, str
     # Use aligned masks: real markers declare purpose, links/code are not prose.
     names = CapabilityNames(capabilities) if capabilities else None
     prose = document_prose(text, names)
-    list_items, dividers, active = prose.list_items, prose.dividers, prose.active
-    owners = {cid: cap['id'] for cap in capabilities for cid in capability_claims(cap)}
+    table_issues, feature_table = [], None
     if strict_table is not None:
         # Strict coverage never follows titles, local anchors or prose aliases.
-        from strict_features import table_errors
-        table_issues = table_errors(text, prose, names or CapabilityNames([]), **strict_table)
-        if strict_table.get('partial'):
-            return table_issues
+        from strict_features import review_table
+        strict_v2 = not strict_table.get('legacy', False)
+        feature_table = review_table(text, prose, names or CapabilityNames([]), **strict_table)
+        table_issues = feature_table.errors
+    if sampled or (strict_table and strict_table.get('partial')):
+        if sampled and not has_reviewed_content(prose, names, text, test_record, confirmed_ids=confirmed_ids,
+                                                feature_table=feature_table):
+            table_issues.append('sampled guide needs reviewed content: add independent prose, a behavior '
+                                'description or a verified confirmed claim outside generated placeholders')
+        return table_issues
+    owners = {cid: cap['id'] for cap in capabilities for cid in capability_claims(cap)}
+    if strict_v2:
+        prose, claims, _ = reviewed_content(prose, names, text, test_record, confirmed_ids=confirmed_ids,
+                                            feature_table=feature_table)
+        named_prose, anchors = prose.named, prose.anchors
+    elif strict_table is not None:
         claims, named_prose, anchors = {}, prose.named, []
     else:
-        claims, named_prose, anchors = index_claims(active, prose, confirmed_ids, names, owners)
+        claims, named_prose, anchors = index_claims(prose.active, prose, confirmed_ids, names, owners)
+    list_items, dividers, active = prose.list_items, prose.dividers, prose.active
     chunks, level, title, visible_title, start = [], 0, '', '', 0
 
     def append_section(end):
@@ -222,7 +293,8 @@ def section_errors(text, root=False, confirmed_ids=None, capabilities=(), *, str
                 covered.add('behavior')
             described.update(ids)
             targets.update(bound)
-        if declared - {'behavior'} and has_explanation(section.prose, tables=section.tables):
+        if declared - {'behavior'} and ((strict_v2 and section.claim_ids)
+                                       or has_explanation(section.prose, tables=section.tables)):
             covered.update(declared - {'behavior'})
     if targets:
         by_anchor = linked_feature_claims(targets, chunks)

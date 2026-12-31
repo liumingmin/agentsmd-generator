@@ -1,7 +1,71 @@
 """Restrict generated guides and preview artifacts to the documented write scope."""
+from functools import cached_property
 from pathlib import Path
 import re
 import unicodedata
+from urllib.parse import unquote, urlsplit
+
+GUIDE_NAME = re.compile(r'AGENTS(?:\.[^. /][^/]*)?\.md', re.I)
+
+
+class BatchPaths:
+    """Look up a fixed set of project paths using the host filesystem's identity."""
+
+    def __init__(self, root, entries, *, read_bytes=None):
+        self.root = Path(root)
+        self.entries = entries
+        self.read_bytes = read_bytes or Path.read_bytes
+
+    def _identity(self, relative):
+        try:
+            info = (self.root / relative).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return info.st_dev, info.st_ino
+
+    @cached_property
+    def _by_identity(self):
+        # Index once per batch. Never fold distinct files on a case-sensitive
+        # volume or invent aliases for outputs that do not yet exist.
+        return {identity: name for name in self.entries if (identity := self._identity(name)) is not None}
+
+    def get(self, relative):
+        if relative in self.entries:
+            return self.entries[relative]
+        if self.entries and (identity := self._identity(relative)) is not None:
+            name = self._by_identity.get(identity)
+            if name is not None:
+                return self.entries[name]
+        return None
+
+
+def batch_paths(root, entries):
+    return entries if isinstance(entries, BatchPaths) else BatchPaths(root, entries)
+
+
+class GuideLinks:
+    """Resolve local links to the same project target for hashing and relocation."""
+
+    def __init__(self, root, documents=None):
+        self.root = Path(root).resolve()
+        self.documents = batch_paths(self.root, documents or {})
+
+    def resolve(self, document, target):
+        url = urlsplit(target)
+        if url.scheme or url.netloc or not url.path:
+            return None
+        try:
+            path = (self.root / Path(document).parent / unquote(url.path)).resolve()
+            relative = path.relative_to(self.root).as_posix()
+            mapped = self.documents.get(relative)
+            if mapped is not None:
+                path = (self.root / mapped).resolve()
+                relative = path.relative_to(self.root).as_posix()
+        except ValueError as exc:
+            raise ValueError(f'link outside project: {target}') from exc
+        except RuntimeError as exc:
+            raise ValueError(f'cannot resolve guide link: {target}') from exc
+        return relative, url.query, url.fragment
 
 
 def contained_path(root, relative):
@@ -25,7 +89,7 @@ def contained_path(root, relative):
 
 def guide_path(root, document):
     target = contained_path(root, document)
-    if not re.fullmatch(r'(?i)AGENTS(?:\.[^. /][^/]*)?\.md', target.name):
+    if not GUIDE_NAME.fullmatch(target.name):
         raise ValueError(f'guide target must be AGENTS.md or AGENTS.<module>.md: {document}')
     parts = Path(document).parts[:-1]
     if any(part.startswith('.') for part in parts) and not (

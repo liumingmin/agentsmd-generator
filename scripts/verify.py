@@ -14,7 +14,9 @@ import os
 import re
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from artifacts import document_text, project_bytes
 from citations import LABEL, REF_PAT, unlinked_citations, valid_anchors
+from guidepaths import batch_paths
 from markdownlinks import without_fences
 from modules import is_source
 
@@ -49,8 +51,11 @@ def local_link_target(md, link):
     return Path(md).parent / unquote(parsed.path)
 
 
-def validate(root, reports, docs, root_document=None, texts=None, *, check_sections=True):
+def validate(root, reports, docs, root_document=None, texts=None, *, check_sections=True, structured=False):
     from schemas import report_errors
+    root = Path(root).resolve()
+    if texts is not None:
+        texts = batch_paths(root, texts)
     errors = [error for source, report in reports.items() for error in report_errors(report, source)]
     warnings, checked = [], 0
     if errors: return errors, warnings, checked
@@ -71,7 +76,7 @@ def validate(root, reports, docs, root_document=None, texts=None, *, check_secti
     def read_source(ref):
         if ref not in cache:
             path = root_path(root, ref)
-            raw = path.read_bytes()
+            raw = project_bytes(root, path, texts)
             cache[ref] = (len(raw.splitlines()), hashlib.sha256(raw).hexdigest())
         return cache[ref]
 
@@ -107,7 +112,7 @@ def validate(root, reports, docs, root_document=None, texts=None, *, check_secti
         return start, end
 
     for md in docs:
-        raw = texts[md] if texts is not None and md in texts else (root / md).read_text(encoding='utf-8')
+        raw = document_text(root, md, texts)
         text = without_fences(raw)
         import markdownlinks
         links, visible = markdownlinks.analyze(raw)
@@ -129,7 +134,8 @@ def validate(root, reports, docs, root_document=None, texts=None, *, check_secti
                 errors.append(f'{md}: link outside project: {link}')
                 continue
             relative = path.relative_to(root).as_posix()
-            planned = texts is not None and relative in texts
+            # Keep the written spelling for the separate label/target check.
+            planned = texts is not None and texts.get(relative) is not None
             if not planned and not path.exists():
                 errors.append(f'{md}: 死链 -> {link}')
                 continue
@@ -150,13 +156,13 @@ def validate(root, reports, docs, root_document=None, texts=None, *, check_secti
             if re.fullmatch(r'L\d+(?:-L\d+)?', fragment):
                 nums = [int(n) for n in re.findall(r'\d+', fragment)]
                 try:
-                    count = len(texts[relative].splitlines()) if planned else len(path.read_bytes().splitlines())
+                    count, _ = read_source(relative)
                     if not 1 <= nums[0] <= nums[-1] <= count:
                         errors.append(f'{md}: 链接锚点超出源码行数: {link}')
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     errors.append(f'{md}: {exc}')
         # Legacy field shorthand is checked only within files cited in the same row.
-        for line in text.splitlines():
+        for line in (() if structured else text.splitlines()):
             refs = [m.group(1) for m in REF_PAT.finditer(line)]
             for typ, field, num in FIELD_PAT.findall(line):
                 hits = [ref for ref in refs if any(
@@ -255,24 +261,22 @@ def run_checks(args):
     docs = [md for md in docs if md not in missing_docs]
     if not docs:
         raise ValueError('未找到 AGENTS*.md 文档')
-    errors, warnings, checked = validate(root, reports, docs, check_sections=mapping is None)
+    from strict_features import FORMAT
+    errors, warnings, checked = validate(root, reports, docs, check_sections=mapping is None,
+                                         structured=(mapping or {}).get('guide_format') == FORMAT)
     errors.extend(mode_errors)
     errors.extend(f'missing module document: {md}' for md in missing_docs)
     try:
         if mapping is not None:
-            import evidence
             import modules
             from strict_features import strict_map
             errs, warns = modules.check(root, mapping, all_reports, require_reviewed=args.require_reviewed,
-                                        confirmed_ids=evidence.confirmed_ids(ledger) if ledger is not None else None, ledger=ledger)
+                                        ledger=ledger, include_evidence=True)
             errors.extend(errs); warnings.extend(warns)
-            if evidence_path.exists():
-                errs, warns = evidence.check(root, ledger, mapping, all_reports, args.require_reviewed)
-                errors.extend(errs); warnings.extend(warns)
-            elif args.require_reviewed and not strict_map(mapping):
+            if ledger is None and args.require_reviewed and not strict_map(mapping):
                 # Strict maps require the ledger in modules.check, including sampled delivery.
                 errors.append('required evidence ledger missing')
-        elif args.modules or args.require_reviewed or evidence_path.exists():
+        elif args.modules or args.require_reviewed or requested_mode == 'sampled' or evidence_path.exists():
             errors.append('module map missing; required for evidence/review checks')
         if args.evidence and not evidence_path.exists(): errors.append('specified evidence ledger missing')
         # Detect added/deleted/ignored sources as well as stale existing hashes.

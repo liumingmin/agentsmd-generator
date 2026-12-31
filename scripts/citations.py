@@ -3,7 +3,6 @@ from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 from artifacts import safe_path
-from feature_entries import document_prose, explanation_error
 import markdownlinks
 
 LABEL = re.compile(r'(.+):L(\d+)(?:-L(\d+))?')
@@ -30,6 +29,7 @@ def citation(root, document, ref):
 
 def validate_citations(root, document, statement, refs, document_text=None, *, confirmed=False, names=None,
                        expected_capability=None):
+    from feature_entries import document_prose
     references = markdownlinks.references(document_text) if document_text is not None else None
     view = document_prose(statement, names, references)
     return validate_visible_citations(root, document, view.links, view.named, refs,
@@ -38,13 +38,18 @@ def validate_citations(root, document, statement, refs, document_text=None, *, c
 
 
 def validate_visible_citations(root, document, links, prose, refs, *, confirmed=False, names=None, tables=None,
-                               expected_capability=None, declarations=()):
+                               expected_capability=None, declarations=(), structured=False, citation_text=None):
     from verify import local_link_target
     from scanpolicy import SOURCE_EXTS
     root = Path(root).resolve()
     expected = {(r['path'], r['line'], r.get('end_line', r['line'])) for r in refs}
     actual, errors = set(), []
-    if confirmed:
+    if confirmed and structured:
+        from reviewblocks import has_body_text
+        if not has_body_text(prose):
+            errors.append('confirmed claim needs a visible explanation in addition to source citations')
+    elif confirmed:
+        from feature_entries import explanation_error
         issue = explanation_error(prose, names, tables=tables, expected_capability=expected_capability,
                                   declarations=declarations)
         if issue:
@@ -74,7 +79,7 @@ def validate_visible_citations(root, document, links, prose, refs, *, confirmed=
                 errors.append(f'source citation requires a path and line label: {target}')
         except ValueError as exc:
             errors.append(str(exc))
-    for match in unlinked_citations(prose):
+    for match in unlinked_citations(prose if citation_text is None else citation_text):
         errors.append(f'source citation requires a clickable target: {match.group(0)}')
     for path, start, end in sorted(expected - actual):
         errors.append(f'evidence missing visible citation: {path}:L{start}-L{end}')

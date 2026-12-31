@@ -169,6 +169,8 @@ class Delivery(unittest.TestCase):
             for key, prose in replacements.items():
                 text = re.sub(r'<!-- agentsmd:placeholder ' + key + r' -->.*?<!-- agentsmd:endplaceholder -->', prose, text, flags=re.S)
             doc.write_text(text + '\n## 待核实事项\n线上部署环境尚未确认，本次未访问线上。\n')
+        self.assertEqual(self.cli(case, 'review.py', 'confirm-section', '--map', str(path), '--module', '.',
+                                  '--section', 'purpose', '--section', 'architecture', '--section', 'commands').returncode, 0)
         result = self.cli(case, 'verify.py', '--modules', str(path), '--require-reviewed', '--strict', '--json')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.cli(case, 'draft.py', '--promote')
@@ -192,7 +194,7 @@ class Delivery(unittest.TestCase):
     def test_rerunning_generator_preserves_reviewed_semantic_sections(self):
         case, reports, mapping, ledger, _ = self.root_preview()
         doc = case.root / mapping['modules'][0]['document']
-        text = doc.read_text().replace('<!-- agentsmd:placeholder architecture -->\n待核实：根据关键实现补充流程。\n<!-- agentsmd:endplaceholder -->', '已阅读的架构说明与调用顺序。')
+        text = doc.read_text().replace('<!-- agentsmd:placeholder architecture -->\n根据关键实现补充流程。\n<!-- agentsmd:endplaceholder -->', '已阅读的架构说明与调用顺序。')
         doc.write_text(text)
         draft.generate(case.root, mapping, reports, ledger)
         self.assertIn('已阅读的架构说明与调用顺序。', doc.read_text())

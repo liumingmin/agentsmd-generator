@@ -282,6 +282,18 @@ class SessionsMarkdown(unittest.TestCase):
             source = '[doc]' + suffix + '\n\n[doc]: file.md'
             self.assertEqual([l.target for l in markdownlinks.links(source)], ['file.md'])
 
+    def test_preformatted_examples_obey_markdown_cell_boundaries(self):
+        table = '| 示例 | 引用 |\n|---|---|\n'
+        for example in ('<pre>未闭合 [示例](skip.md)', '<PRE title="</pre>">[示例](skip.md)',
+                        '<div hidden><pre>示例</pre>[隐藏](skip.md)</div>',
+                        '<span hidden><pre><pre>示例</pre></pre>[隐藏](skip.md)</span>'):
+            with self.subTest(example=example):
+                text = table + f'| {example} | [同一行](file.md) |\n| 下一行 | [可见](file.md) |\n\n[后文](file.md)'
+                self.assertEqual([link.target for link in markdownlinks.links(text)], ['file.md'] * 3)
+                self.assertEqual(markdownlinks.rewrite(text, lambda p: '../' + p), text.replace('file.md', '../file.md'))
+        cell = '<div hidden><pre>示例</pre>[隐藏](skip.md)</div>[显示](file.md)'
+        self.assertEqual([link.target for link in markdownlinks.links(table + f'| {cell} | ok |')], ['file.md'])
+
     def test_html_literal_regions_do_not_change_hidden_ancestors(self):
         for body in ('<![CDATA[\n{}\n]]>', '<?custom\n{}\n?>', '<textarea id="x">\n{}\n</textarea>',
                      '<script>const text = "{}"</script>', '<style>/* {} */</style>'):
@@ -681,8 +693,9 @@ class SessionsMarkdown(unittest.TestCase):
         root_doc = case.root / preview['modules'][0]['document']
         child = Path(preview['modules'][1]['document']).name
         with root_doc.open('a') as stream: stream.write('\n[Detailed module][child-guide]\n\n[child-guide]: ' + child + '\n')
-        captured = evidence.capture(case.root, captured, reports)
+        captured = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
         self.assertEqual(evidence.check(case.root, captured, preview, reports)[0], [])
+        artifacts.write_json(artifacts.ledger_path(case.root, preview), captured)
         out, promoted = promotion.promote(case.root, preview, captured, reports)
         final_doc = case.root / promoted['claims'][0]['document']
         self.assertIn('[src/service.py:L1-L3][source]', final_doc.read_text())

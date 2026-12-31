@@ -133,7 +133,7 @@ def recover(root):
         return recover_locked(root, directory)
 
 
-def apply(root, writes, originals=None, after_replace=None, dependencies=None):
+def apply(root, writes, originals=None, after_replace=None, dependencies=None, *, before_replace=None):
     """On ordinary failure roll back; process termination leaves a recoverable batch."""
     root = Path(root).resolve()
     directory = store(root)
@@ -161,6 +161,8 @@ def apply(root, writes, originals=None, after_replace=None, dependencies=None):
                 if before is not None: replace_bytes(stage / f'{i}.before', before, 0o600)
                 replace_bytes(stage / f'{i}.after', after, 0o600)
                 journal['entries'].append({'path': relative, 'before_hash': hashed(before), 'after_hash': digest(after), 'mode': mode})
+            if before_replace:
+                before_replace()
             for relative, path, before, after, mode in planned:
                 target(root, relative)
                 if read_bytes(path) != before: raise ValueError(f'guide changed while staging: {relative}')

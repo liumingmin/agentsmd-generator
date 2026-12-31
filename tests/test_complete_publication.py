@@ -12,6 +12,7 @@ import draft
 import evidence
 import modules
 import promotion
+from review import confirm_sections
 import test_publication
 from test_quality import FEATURE_DESCRIPTION, FEATURE_TABLE
 
@@ -23,7 +24,15 @@ def legacy_errors(text):
 
 
 def with_feature_table(text):
-    return text.replace('## 依赖与协作', '\n' + FEATURE_TABLE + '\n\n## 依赖与协作')
+    prefix, marker, rest = text.partition('<!-- agentsmd:content behavior -->')
+    _, end, suffix = rest.partition('<!-- agentsmd:endcontent -->')
+    return prefix + marker + '\n' + FEATURE_TABLE + '\n' + end + suffix
+
+
+def publish_capture(case, preview, ledger, reports):
+    """Persist an in-memory capture just as evidence.py does before promotion."""
+    artifacts.write_json(artifacts.ledger_path(case.root, preview), ledger)
+    return promotion.promote(case.root, preview, ledger, reports)
 
 
 class CompletePublication(unittest.TestCase):
@@ -36,13 +45,15 @@ class CompletePublication(unittest.TestCase):
         case = helper.case()
         case.write('src/other.py', 'def other(): return 2\n')
         reports, mapping, module, ledger = case.fixture()
-        case.complete(mapping, module)
+        case.complete(mapping, module, strict=True)
         mapping['delivery']['mode'] = 'sampled'
         module['review']['scope'] = 'sampled'
         module['review']['reviewed_files'] = ['src/service.py']
         module['review']['capabilities'][0]['status'] = 'pending'
+        module['review']['sections']['behavior'] = {'status': 'pending'}
         doc = case.root / module['document']
-        doc.write_text(doc.read_text().replace('run 对合法输入返回输入加一。', '待核实：run 的结果尚未完成核对。'))
+        doc.write_text(doc.read_text().replace('run 对合法输入返回输入加一。', '待核实：run 的结果尚未完成核对。')
+                       .replace('[src/service.py:L1-L3](src/service.py#L1-L3) |', ' |'))
         ledger['claims'][0].update(status='unknown', reason='Partial reading in progress')
         ledger = evidence.capture(case.root, ledger, reports)
         helper.save(case, reports, mapping, ledger)
@@ -78,6 +89,162 @@ class CompletePublication(unittest.TestCase):
         self.assertIn('抽样审阅', (case.root / module['document']).read_text())
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'sampled', '--json').returncode, 0)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--json').returncode, 1)
+
+    def assert_sampled_blocked(self, helper, case, mapping, error):
+        before = helper.final_bytes(case, mapping)
+        path = case.root / '.agentsmd/drafts/modules.draft.json'
+        for script, args in [('verify.py', ('--modules', str(path), '--json')), ('draft.py', ('--promote',))]:
+            result = helper.cli(case, script, *args, '--delivery', 'sampled')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stdout + result.stderr)
+            self.assertEqual(helper.final_bytes(case, mapping), before)
+
+    def test_pending_claims_keep_their_owner_and_registered_aspect(self):
+        helper = self.helper()
+        case, reports, mapping, preview, captured = self.sampled(helper)
+        directory = case.root / '.agentsmd/drafts'
+        path = directory / 'evidence.draft.json'
+        doc = case.root / captured['claims'][0]['document']
+        original = doc.read_text()
+        for status, label in [('unknown', '待核实'), ('inferred', '推断')]:
+            doc.write_text(original.replace('待核实：run', label + '：run'))
+            captured['claims'][0]['status'] = status
+            valid = evidence.capture(case.root, captured, reports)
+            self.assertEqual(evidence.check(case.root, valid, preview, reports)[0], [])
+            for field, value in [('capability', 'other'), ('aspect', 'failure'), ('aspect', None)]:
+                with self.subTest(status=status, field=field, value=value):
+                    bad = copy.deepcopy(valid)
+                    if value:
+                        bad['claims'][0][field] = value
+                    else:
+                        del bad['claims'][0][field]
+                    artifacts.write_json(path, bad)
+                    self.assert_sampled_blocked(helper, case, mapping, 'claim ownership mismatch')
+        artifacts.write_json(path, valid)
+        for args in [('--promote', '--delivery', 'sampled'), ('--new-preview', '--out-dir', '.agentsmd/drafts/next')]:
+            result = helper.cli(case, 'draft.py', *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_sampled_primary_claim_requires_an_active_aspect_assignment(self):
+        helper = self.helper()
+        case, reports, mapping, preview, captured = self.sampled(helper)
+        directory = case.root / '.agentsmd/drafts'
+        mp = directory / 'modules.draft.json'
+        ep = directory / 'evidence.draft.json'
+        aspects = preview['modules'][1]['review']['capabilities'][0]['aspects']
+        claim = captured['claims'][0]
+        doc = case.root / claim['document']
+        original = doc.read_text()
+        for status, label in [('unknown', '待核实'), ('inferred', '推断')]:
+            doc.write_text(original.replace('待核实：run', label + '：run'))
+            claim['status'] = status
+            for item, aspect in [(dict(status='pending'), 'configuration'),
+                                 (dict(status='pending', claims=['future-success']), 'success'),
+                                 (dict(status='not_applicable', reason='无结果', claims=['run-success']), None)]:
+                with self.subTest(status=status, item=item, aspect=aspect):
+                    aspects['success'] = item
+                    if aspect:
+                        claim['aspect'] = aspect
+                    else:
+                        claim.pop('aspect', None)
+                    artifacts.write_json(mp, preview)
+                    artifacts.write_json(ep, evidence.capture(case.root, captured, reports))
+                    self.assert_sampled_blocked(helper, case, mapping, 'claim ownership mismatch')
+            aspects['success'] = dict(status='pending', claims=['run-success'])
+            claim['aspect'] = 'success'
+            valid = evidence.capture(case.root, captured, reports)
+            self.assertEqual(evidence.check(case.root, valid, preview, reports)[0], [])
+        artifacts.write_json(mp, preview)
+        artifacts.write_json(ep, valid)
+        result = helper.cli(case, 'draft.py', '--promote', '--delivery', 'sampled')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'sampled', '--json').returncode, 0)
+
+    def test_unreviewed_module_cannot_publish_stale_review_navigation(self):
+        helper = self.helper()
+        case, reports, mapping, preview, captured = self.sampled(helper)
+        path = case.root / '.agentsmd/drafts/modules.draft.json'
+        module = next(m for m in preview['modules'] if m['files'])
+        module['review'].update(scope='unreviewed', reviewed_files=[])
+        doc = case.root / module['document']
+        for scope in ('unreviewed', None):
+            if not scope:
+                del module['review']['scope']
+            artifacts.write_json(path, preview)
+            self.assert_sampled_blocked(helper, case, mapping, 'generated review status is stale')
+            doc.write_text(doc.read_text().replace('抽样审阅，未完成整个模块。', '已登记完整审阅范围；仍须运行交付校验。'))
+        result = helper.cli(case, 'draft.py', '--map', str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('待核实：尚未完成实现阅读。', doc.read_text())
+        result = helper.cli(case, 'draft.py', '--promote', '--delivery', 'sampled')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'sampled', '--json').returncode, 0)
+
+    def test_pending_claim_ids_are_checked_before_sampled_publication(self):
+        helper = self.helper()
+        case, reports, mapping, preview, captured = self.sampled(helper)
+        path = case.root / '.agentsmd/drafts/modules.draft.json'
+        for bad_id, conflict, error in [('invalid id', None, 'invalid claim ID'),
+                                       ('future-claim', 'failure', 'duplicate claim ID'),
+                                       ('future-claim', 'parent', 'duplicate claim ID')]:
+            with self.subTest(conflict=conflict):
+                current = copy.deepcopy(preview)
+                aspects = current['modules'][1]['review']['capabilities'][0]['aspects']
+                aspects['input'] = dict(status='pending', claims=[bad_id])
+                if conflict == 'failure':
+                    aspects['failure'] = dict(status='pending', claims=[bad_id])
+                elif conflict == 'parent':
+                    current['modules'][0]['review']['capabilities'] = [
+                        dict(id='other', title='其他', aspects=dict(input=dict(status='pending', claims=[bad_id])))]
+                artifacts.write_json(path, current)
+                self.assert_sampled_blocked(helper, case, mapping, error)
+                result = helper.cli(case, 'draft.py', '--map', str(path))
+                self.assertIn(error, result.stderr)
+        # Distinct, pending IDs can be generated in the following session.
+        aspects = preview['modules'][1]['review']['capabilities'][0]['aspects']
+        aspects['input'] = dict(status='pending', claims=['future-input'])
+        aspects['failure'] = dict(status='pending', claims=['future-failure'])
+        artifacts.write_json(path, preview)
+        for args in [('--promote', '--delivery', 'sampled'), ('--new-preview', '--out-dir', '.agentsmd/drafts/next')]:
+            result = helper.cli(case, 'draft.py', *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        claims = artifacts.read_json(path.parent / 'next/evidence.draft.json')['claims']
+        self.assertEqual({c['id'] for c in claims}, {'run-success', 'future-input', 'future-failure'})
+
+    def test_sampled_publication_requires_title_for_future_claim_drafts(self):
+        helper = self.helper()
+        case, reports, mapping, preview, captured = self.sampled(helper)
+        path = case.root / '.agentsmd/drafts/modules.draft.json'
+        cap = preview['modules'][1]['review']['capabilities'][0]
+        cap['aspects']['input'] = dict(status='pending', claims=['future-input'])
+        del cap['title']
+        artifacts.write_json(path, preview)
+        self.assert_sampled_blocked(helper, case, mapping, 'capability needs a title')
+        cap['title'] = '单项计算'
+        artifacts.write_json(path, preview)
+        for args in [('--promote', '--delivery', 'sampled'), ('--new-preview', '--out-dir', '.agentsmd/drafts/next')]:
+            result = helper.cli(case, 'draft.py', *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        next_doc = path.parent / 'next' / preview['modules'][1]['final_document']
+        self.assertIn('单项计算的输入与校验', next_doc.read_text())
+
+    def test_legacy_missing_title_is_repairable_in_a_new_preview(self):
+        helper = self.helper()
+        case, reports, mapping, preview, captured = self.sampled(helper)
+        path = case.root / '.agentsmd/modules.json'
+        old = artifacts.read_json(path)
+        cap = old['modules'][1]['review']['capabilities'][0]
+        del cap['title']
+        cap['aspects']['input'] = dict(status='pending', claims=['future-input'])
+        artifacts.write_json(path, old)
+        before = helper.final_bytes(case, old)
+        result = helper.cli(case, 'draft.py', '--new-preview', '--out-dir', '.agentsmd/drafts/repair')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        directory = case.root / '.agentsmd/drafts/repair'
+        self.assertIn('待核实：run的输入与校验', (directory / old['modules'][1]['document']).read_text())
+        proposed = artifacts.read_json(directory / 'modules.draft.json')
+        self.assertNotIn('title', proposed['modules'][1]['review']['capabilities'][0])
+        self.assertEqual(helper.final_bytes(case, old), before)
 
     def test_changing_delivery_flag_or_json_cannot_bypass_incomplete_reading_and_evidence(self):
         helper = self.helper()
@@ -208,8 +375,8 @@ class CompletePublication(unittest.TestCase):
                 self.assertEqual(before['claims'][0]['statement'], body)
                 doc.write_text(text.replace('run(-1) -> 0', 'run(-1) -> 999'))
                 self.assert_blocked(helper, case, mapping, preview, before, 'missing or changed Markdown claim')
-        current = evidence.capture(case.root, captured, reports)
-        _, final = promotion.promote(case.root, preview, current, reports)
+        current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
+        _, final = publish_capture(case, preview, current, reports)
         self.assertIn('run(-1) -> 999', final['claims'][0]['statement'])
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
@@ -231,9 +398,9 @@ class CompletePublication(unittest.TestCase):
                 text = original.replace(claim['statement'].splitlines()[0], note)
                 doc.write_text(text.replace(FEATURE_DESCRIPTION, note))
                 current = evidence.capture(case.root, captured, reports)
-                self.assertTrue(any('for capability run' in e for e in
+                self.assertTrue(any('behavior' in e for e in
                                     modules.check(case.root, preview, reports, require_reviewed=True)[0]))
-                self.assert_blocked(helper, case, mapping, preview, current, 'confirmed claim needs a visible explanation')
+                self.assert_blocked(helper, case, mapping, preview, current, 'claim confirmation')
 
     def test_feature_list_needs_behavior_even_when_a_claim_exists_elsewhere(self):
         helper = self.helper()
@@ -320,9 +487,9 @@ class CompletePublication(unittest.TestCase):
         claim = captured['claims'][0]
         doc = case.root / claim['document']
         block = '<!-- agentsmd:claim run-success -->\n' + claim['statement'] + '\n<!-- agentsmd:endclaim -->'
-        text = doc.read_text().replace(block, '').replace(FEATURE_TABLE, FEATURE_TABLE + '\n\n' + block)
+        text = doc.read_text().replace(block, '') + '\n' + block
         doc.write_text(text.replace('run 对合法输入返回输入加一。', '合法输入会返回原值加一。'))
-        captured = evidence.capture(case.root, captured, reports)
+        captured = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
         artifacts.write_json(case.root / '.agentsmd/drafts/evidence.draft.json', captured)
         self.assertEqual(helper.cli(case, 'draft.py', '--promote').returncode, 0)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
@@ -360,9 +527,10 @@ class CompletePublication(unittest.TestCase):
         doc.write_text(original.replace('<!-- agentsmd:claim ', '<div hidden>\n<!-- agentsmd:claim ')
                        .replace('<!-- agentsmd:endclaim -->', '<!-- agentsmd:endclaim -->\n</div>'))
         self.assert_blocked(helper, case, mapping, preview, captured, 'evidence missing visible citation')
-        doc.write_text(original.replace(desc, desc + '\n\n<span>' + feature + '</span>')
+        doc.write_text((original + '\n\n<span>' + feature + '</span>')
                        .replace(citation, '<span title="not hidden">' + citation + '</span>', 1))
-        promotion.promote(case.root, preview, evidence.capture(case.root, captured, reports), reports)
+        current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
+        publish_capture(case, preview, current, reports)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
     def test_confirmed_claim_requires_its_own_visible_explanation(self):
@@ -423,10 +591,10 @@ class CompletePublication(unittest.TestCase):
             with self.subTest(body=body):
                 doc.write_text(original.replace(claim['statement'], body) + definition)
                 recaptured = evidence.capture(case.root, captured, reports)
-                self.assert_blocked(helper, case, mapping, preview, recaptured, 'confirmed claim needs a visible explanation')
+                self.assert_blocked(helper, case, mapping, preview, recaptured, 'claim confirmation')
         body = '| 行为 | 证据 |\n|---|---|\n| ' + prose + ' | ' + ref + ' |'
         doc.write_text(original.replace(claim['statement'], body) + definition)
-        artifacts.write_json(case.root / '.agentsmd/drafts/evidence.draft.json', evidence.capture(case.root, captured, reports))
+        artifacts.write_json(case.root / '.agentsmd/drafts/evidence.draft.json', evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success']))
         self.assertEqual(helper.cli(case, 'draft.py', '--promote').returncode, 0)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
@@ -449,9 +617,9 @@ class CompletePublication(unittest.TestCase):
                 doc.write_text(original.replace(FEATURE_TABLE, body)
                                .replace(claim['statement'].splitlines()[0], body + '\n'))
                 current = evidence.capture(case.root, captured, reports)
-                self.assertTrue(any('for capability run' in e for e in
+                self.assertTrue(any('behavior' in e for e in
                                     modules.check(case.root, preview, reports, require_reviewed=True)[0]))
-                self.assert_blocked(helper, case, mapping, preview, current, 'confirmed claim needs a visible explanation')
+                self.assert_blocked(helper, case, mapping, preview, current, 'claim confirmation')
 
     def test_feature_cell_with_inline_name_and_behavior_passes_both_publication_checks(self):
         helper = self.helper()
@@ -487,7 +655,7 @@ class CompletePublication(unittest.TestCase):
                                                 '## 单项入口\n<!-- agentsmd:claim run-success -->')
                                .replace(prose, content + '\n')
                                .replace(FEATURE_TABLE, content))
-                captured = evidence.capture(case.root, captured, reports)
+                captured = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
                 self.assertEqual(legacy_errors(doc.read_text()), [])
                 self.assertEqual(evidence.check(case.root, captured, preview, reports)[0], [])
         doc.write_text(with_feature_table(doc.read_text()))
@@ -540,7 +708,8 @@ class CompletePublication(unittest.TestCase):
                 self.assert_blocked(helper, case, mapping, preview, evidence.capture(case.root, captured, reports),
                                     'anchor')
         doc.write_text(original.replace(citation, '> ' + use + '\n>\n> ' + definition, 1))
-        promotion.promote(case.root, preview, evidence.capture(case.root, captured, reports), reports)
+        current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
+        publish_capture(case, preview, current, reports)
         self.assertIn('[src]: src/service.py#L1-L3', (case.root / ledger['claims'][0]['document']).read_text())
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
@@ -569,9 +738,9 @@ class CompletePublication(unittest.TestCase):
                 self.assert_blocked(helper, case, mapping, preview, captured, '超出源码行数')
         suffix = '\n\n'.join(extra.format('[src/service.py:L2](../../src/service.py#L2)') for extra in extras[:-1])
         doc.write_text(original.replace(citation, quoted, 1) + '\n\n' + suffix)
-        updated = evidence.capture(case.root, captured, reports)
+        updated = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
         self.assertEqual(evidence.check(case.root, updated, preview, reports)[0], [])
-        promotion.promote(case.root, preview, updated, reports)
+        publish_capture(case, preview, updated, reports)
         final = (case.root / ledger['claims'][0]['document']).read_text()
         self.assertIn(quoted.replace('../../src/', 'src/'), final)
         self.assertIn(suffix.replace('../../src/', 'src/'), final)
@@ -660,13 +829,14 @@ class CompletePublication(unittest.TestCase):
         second = '[s]: ../../src/service.py#L1-L3'
         text = original.replace(citation, use + first + second, 1)
         doc.write_text(text)
-        updated = evidence.capture(case.root, captured, reports)
+        updated = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
         self.assert_blocked(helper, case, mapping, preview, updated, 'anchor')
         valid = text.replace('#L999', '#L1-L3').replace('\n\n</div>\n\n' + second,
                                                         '\n\n</div>\n\n[s]: unused.md')
         extra = '\n\n'.join(p + '\n\n[src/service.py:L2](../../src/service.py#L2) `run`' for p in prefixes)
         doc.write_text(valid + '\n\n' + extra + '\n')
-        promotion.promote(case.root, preview, evidence.capture(case.root, updated, reports), reports)
+        current = evidence.capture(case.root, updated, reports, mapping=preview, confirm=['run-success'])
+        publish_capture(case, preview, current, reports)
         final = (case.root / ledger['claims'][0]['document']).read_text()
         self.assertIn('[s]: src/service.py#L1-L3', final)
         self.assertIn('[s]: unused.md', final)
@@ -706,10 +876,12 @@ class CompletePublication(unittest.TestCase):
             with self.subTest(action=action):
                 text = original.replace(FEATURE_DESCRIPTION, action)
                 doc.write_text(text.replace(claim['statement'].splitlines()[0], '`run` ' + action))
-                current = evidence.capture(case.root, captured, reports)
-                self.assertEqual(modules.check(case.root, preview, reports, require_reviewed=True)[0], [])
+                current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
+                preview = confirm_sections(case.root, preview, reports, 'src', ['behavior'], ledger=current)
+                self.assertEqual(modules.check(case.root, preview, reports, require_reviewed=True, ledger=current)[0], [])
                 self.assertEqual(evidence.check(case.root, current, preview, reports)[0], [])
-        promotion.promote(case.root, preview, current, reports)
+        artifacts.write_json(case.root / preview['preview']['directory'] / 'modules.draft.json', preview)
+        publish_capture(case, preview, current, reports)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
     def test_table_identities_and_counts_alone_do_not_explain_a_section(self):
@@ -995,9 +1167,9 @@ class CompletePublication(unittest.TestCase):
                 doc.write_text(original.replace(claim['statement'].splitlines()[0], table + '\n')
                                .replace(FEATURE_TABLE, table))
                 current = evidence.capture(case.root, captured, reports)
-                self.assertTrue(any('for capability run' in e for e in
+                self.assertTrue(any('behavior' in e for e in
                                     modules.check(case.root, preview, reports, require_reviewed=True)[0]))
-                self.assert_blocked(helper, case, mapping, preview, current, 'confirmed claim needs a visible explanation')
+                self.assert_blocked(helper, case, mapping, preview, current, 'claim confirmation')
 
     def test_qualified_display_name_takes_priority_over_a_different_title_prefix(self):
         caps = [{'id': 'run', 'title': '计算'}, {'id': 'batch-run', 'title': '批量计算'}]
@@ -1180,7 +1352,7 @@ class CompletePublication(unittest.TestCase):
                 body = heading + '\n' + claim['statement'] + '\n### 失败处理\n负值触发异常。'
                 text = original.replace(claim['statement'], body)
                 doc.write_text(text)
-                current = evidence.capture(case.root, captured, reports)
+                current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
                 self.assertEqual(legacy_errors(doc.read_text()), [])
                 self.assertEqual(evidence.check(case.root, current, preview, reports, require_modules=True)[0], [])
                 doc.write_text(text.replace('### 失败处理', '## 失败处理'))
@@ -1190,7 +1362,7 @@ class CompletePublication(unittest.TestCase):
         doc.write_text(text)
         self.assertEqual(legacy_errors(doc.read_text()), [])
         doc.write_text(with_feature_table(doc.read_text()))
-        promotion.promote(case.root, preview, current, reports)
+        publish_capture(case, preview, current, reports)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
     def test_cross_heading_claim_cannot_also_describe_a_dependency(self):
@@ -1279,10 +1451,12 @@ class CompletePublication(unittest.TestCase):
         label = '[src/service.py:L1-L3]'
         text = original.replace(citation, label + label, 1) + f'\n\n- {label}:\n../../src/service.py#L999\n\n{label}: ../../src/service.py#L1-L3\n'
         doc.write_text(text)
-        current = evidence.capture(case.root, captured, reports)
+        current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
         self.assert_blocked(helper, case, mapping, preview, current, 'anchor')
         doc.write_text(text.replace('L999', 'L1-L3'))
-        promotion.promote(case.root, preview, current, reports)
+        self.assert_blocked(helper, case, mapping, preview, current, 'claim confirmation')
+        current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
+        publish_capture(case, preview, current, reports)
         final = (case.root / ledger['claims'][0]['document']).read_text()
         self.assertIn(f'- {label}:\nsrc/service.py#L1-L3\n\n{label}: ../../src/service.py#L1-L3', final)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
@@ -1378,7 +1552,8 @@ class CompletePublication(unittest.TestCase):
         table = '\n| 名称 | 证据 |\n|---|---|\n| run | [src/service.py:L1-L3][a\\|b] |'
         doc.write_text(original.replace(citation, table, 1) + '\n\n[a|b]: ../../src/service.py#L1-L3\n'
                        + suffix.format('[src/service.py:L2](../../src/service.py#L2)'))
-        promotion.promote(case.root, preview, evidence.capture(case.root, captured, reports), reports)
+        current = evidence.capture(case.root, captured, reports, mapping=preview, confirm=['run-success'])
+        publish_capture(case, preview, current, reports)
         published = (case.root / ledger['claims'][0]['document']).read_text()
         self.assertIn('[a|b]: src/service.py#L1-L3', published)
         self.assertIn('[src/service.py:L2](src/service.py#L2)', published)
@@ -1389,7 +1564,7 @@ class CompletePublication(unittest.TestCase):
         case = helper.case()
         case.write('src/cli.py', 'from .service import run\nrun(1)\n')
         reports, mapping, module, ledger = case.fixture()
-        case.complete(mapping, module)
+        case.complete(mapping, module, strict=True)
         module['review'].update(reviewed_files=['src/cli.py'], entrypoint=['src/cli.py'], implementation=['src/cli.py'],
                                 exclusions=[{'path': 'src/service.py', 'reason': 'Outside this reading.'}])
         claim = ledger['claims'][0]
@@ -1432,7 +1607,7 @@ class CompletePublication(unittest.TestCase):
         wrapper = 'src/cli.py'
         case.write(wrapper, 'from .service import run\n\ndef main(value):\n    return run(value)\n')
         reports, mapping, module, ledger = case.fixture()
-        case.complete(mapping, module)
+        case.complete(mapping, module, strict=True)
         helper.save(case, reports, mapping, ledger)
         preview, claims = draft.generate(case.root, mapping, reports, ledger)
         captured = evidence.capture(case.root, {'claims': claims}, reports)
@@ -1452,7 +1627,7 @@ class CompletePublication(unittest.TestCase):
         doc.write_text(doc.read_text().replace('run 对合法输入返回输入加一。', 'run 对合法输入返回输入加一。'
                        '调用方传入订单版本。[src/cancel_order.py:L5](../../src/cancel_order.py#L5)'))
         run['evidence'].append({'role': 'caller', 'path': entry, 'line': 5})
-        captured = evidence.capture(case.root, {'claims': claims}, reports)
+        captured = evidence.capture(case.root, {'claims': claims}, reports, mapping=preview, confirm=['run-success'])
         artifacts.write_json(case.root / '.agentsmd/drafts/modules.draft.json', preview)
         self.assert_blocked(helper, case, mapping, preview, captured, 'entrypoint ' + entry)
 
@@ -1460,7 +1635,7 @@ class CompletePublication(unittest.TestCase):
                        '[src/cancel_order.py:L3-L4](../../src/cancel_order.py#L3-L4)\n<!-- agentsmd:endclaim -->\n')
         claim = dict(claims[0], id='cancel', capability='cancel-order',
                      evidence=[{'role': 'implementation', 'path': entry, 'line': 3, 'end_line': 4}])
-        captured = evidence.capture(case.root, {'claims': claims + [claim]}, reports)
+        captured = evidence.capture(case.root, {'claims': claims + [claim]}, reports, mapping=preview, confirm=['run-success', 'cancel'])
         # An orphan claim in the same document cannot stand in for a listed capability.
         self.assertTrue(any('entrypoint ' + entry in e for e in evidence.check(case.root, captured, preview, reports, True)[0]))
         capability = copy.deepcopy(review['capabilities'][0])
@@ -1473,6 +1648,8 @@ class CompletePublication(unittest.TestCase):
                        '\n| cancel-order | 取消订单 | 取消订单会将订单标记为 cancelled。 | '
                        '[src/cancel_order.py:L3-L4](../../src/cancel_order.py#L3-L4) |'))
         artifacts.write_json(case.root / '.agentsmd/drafts/evidence.draft.json', captured)
+        preview = confirm_sections(case.root, preview, reports, 'src', ['behavior'], ledger=captured)
+        artifacts.write_json(case.root / '.agentsmd/drafts/modules.draft.json', preview)
         self.assertEqual(helper.cli(case, 'draft.py', '--promote').returncode, 0)
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
@@ -1486,7 +1663,7 @@ class CompletePublication(unittest.TestCase):
         doc.write_text(doc.read_text().replace(run['statement'], run['statement'] +
                        '\nCLI 入口将参数交给 run。[src/cli.py:L3-L4](src/cli.py#L3-L4)'))
         run['evidence'].append({'role': 'entrypoint', 'path': wrapper, 'line': 3, 'end_line': 4})
-        helper.save(case, reports, final, evidence.capture(case.root, ledger, reports))
+        helper.save(case, reports, final, evidence.capture(case.root, ledger, reports, mapping=final, confirm=['run-success']))
         self.assertEqual(helper.cli(case, 'verify.py', '--delivery', 'complete', '--strict').returncode, 0)
 
 

@@ -5,6 +5,7 @@ module/evidence checkers; unknown extension fields remain forward compatible.
 """
 import re
 from pathlib import PurePosixPath
+from claimids import ASPECTS, CLAIM_ID, assignment_errors
 
 CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.:-]+')
 
@@ -49,6 +50,15 @@ class Validator:
     def strings(self, value, path):
         if self.array(value, path):
             for i, item in enumerate(value): self.string(item, f'{path}[{i}]')
+
+    def claim_id(self, value, path):
+        if self.string(value, path) and not CLAIM_ID.fullmatch(value):
+            self.error(path, f'invalid claim ID: {value!r}')
+
+    def claim_ids(self, value, path):
+        if self.array(value, path):
+            for i, cid in enumerate(value):
+                self.claim_id(cid, f'{path}[{i}]')
 
     def boolean(self, value, path):
         if type(value) is not bool: self.error(path, 'expected boolean')
@@ -173,20 +183,45 @@ def capability(v, item, path):
     if not v.obj(item, path): return
     for name in ('id', 'title', 'status'):
         v.field(item, name, path, v.string, name == 'id')
-    v.field(item, 'claims', path, v.strings)
+    v.field(item, 'claims', path, v.claim_ids)
     if 'aspects' in item and v.obj(item['aspects'], path + '.aspects'):
         for name, aspect in item['aspects'].items():
             ap = path + '.aspects.' + name
-            if name not in ('input', 'success', 'failure', 'configuration'):
+            if name not in ASPECTS:
                 v.error(ap, 'unknown capability aspect')
             if not v.obj(aspect, ap): continue
             v.field(aspect, 'status', ap, v.string, True)
             v.field(aspect, 'reason', ap, lambda a, p: v.string(a, p, True))
-            v.field(aspect, 'claims', ap, v.strings)
+            v.field(aspect, 'claims', ap, v.claim_ids)
             if 'evidence' in aspect: refs(v, aspect['evidence'], ap + '.evidence')
 
 
 def mapping_errors(mapping):
+    return mapping_structure_errors(mapping) or assignment_errors(mapping)
+
+
+def guide_layout_errors(mapping):
+    """A v3 preview mirrors each final path exactly, even for nested sessions."""
+    preview = mapping.get('preview')
+    if preview is not None:
+        directory = PurePosixPath(preview['directory'])
+        if directory.parts[:2] != ('.agentsmd', 'drafts'):
+            return ['preview output must be .agentsmd/drafts or a subdirectory']
+    errors = []
+    for module in mapping['modules']:
+        mid, document = module['id'], module['document']
+        if preview is None:
+            if 'final_document' in module or PurePosixPath(document).parts[0] == '.agentsmd':
+                errors.append(f'{mid}: preview lacks final target/baseline metadata')
+            continue
+        final = module.get('final_document')
+        if not final or PurePosixPath(final).parts[0] == '.agentsmd' or document != (directory / final).as_posix():
+            errors.append(f'{mid}: preview evidence target does not match the session layout')
+    return errors
+
+
+def mapping_structure_errors(mapping):
+    """Check traversability first so read-only checks can collect all semantic errors."""
     v = Validator('modules')
     if not v.obj(mapping, '$'): return v.errors
     for name, check in [('root', v.string), ('root_module', v.string), ('modules', v.array)]:
@@ -195,8 +230,8 @@ def mapping_errors(mapping):
     for name in ('scope', 'delivery', 'budgets'): v.field(mapping, name, '$', v.obj)
     scope_fields(v, mapping.get('scope'), '$.scope')
     if 'guide_format' in mapping:
-        from strict_features import FORMAT
-        if mapping['guide_format'] != FORMAT:
+        from strict_features import FORMAT, FORMATS
+        if mapping['guide_format'] not in FORMATS:
             v.error('$.guide_format', f'unsupported guide format, expected {FORMAT}')
     if 'preview' in mapping and v.obj(mapping['preview'], '$.preview'):
         preview = mapping['preview']
@@ -222,6 +257,20 @@ def mapping_errors(mapping):
         for name in ('oversized', 'needs_manual_split'): v.field(module, name, path, v.boolean)
         if 'review' not in module or not v.obj(module['review'], path + '.review'): continue
         review, rp = module['review'], path + '.review'
+        if mapping.get('guide_format') == 'strict-v3' and 'sections' in review and v.obj(review['sections'], rp + '.sections'):
+            from reviewblocks import KEYS
+            for key, record in review['sections'].items():
+                sp = rp + '.sections.' + key
+                if key not in KEYS:
+                    v.error(sp, 'unknown section ID')
+                if not v.obj(record, sp):
+                    continue
+                if record.get('status') not in ('pending', 'confirmed', 'not_applicable'):
+                    v.error(sp, 'invalid section status')
+                v.field(record, 'claims', sp, v.claim_ids)
+                v.field(record, 'reason', sp, v.string, record.get('status') == 'not_applicable')
+                for name in ('content_hash', 'review_hash'):
+                    v.field(record, name, sp, v.string)
         v.field(review, 'scope', rp, v.string)
         v.field(review, 'recorded_at', rp, v.string)
         for name in ('entrypoint', 'implementation', 'reviewed_files'): v.field(review, name, rp, v.paths)
@@ -258,6 +307,8 @@ def mapping_errors(mapping):
                 v.field(test['execution'], 'inputs_unchanged', tp + '.execution', v.boolean)
                 v.field(test['execution'], 'scope', tp + '.execution', v.obj)
                 scope_fields(v, test['execution'].get('scope'), tp + '.execution.scope')
+    if not v.errors and mapping.get('guide_format') == 'strict-v3':
+        return guide_layout_errors(mapping)
     return v.finish()
 
 
@@ -267,13 +318,19 @@ def ledger_errors(ledger, draft=False):
     v.field(ledger, 'claims', '$', v.array, True)
     v.field(ledger, 'root', '$', v.string, not draft)
     v.field(ledger, 'schema_version', '$', v.integer)
+    seen = set()
     for i, claim in enumerate(ledger.get('claims', []) if isinstance(ledger.get('claims'), list) else []):
         path = f'$.claims[{i}]'
         if not v.obj(claim, path): continue
-        for name in ('id', 'module', 'kind', 'status'): v.field(claim, name, path, v.string, True)
+        v.field(claim, 'id', path, v.claim_id, True)
+        if isinstance(cid := claim.get('id'), str):
+            if cid in seen:
+                v.error(path + '.id', f'duplicate claim ID: {cid!r}')
+            seen.add(cid)
+        for name in ('module', 'kind', 'status'): v.field(claim, name, path, v.string, True)
         v.field(claim, 'document', path, v.relative, True)
         for name in ('reason', 'statement'): v.field(claim, name, path, lambda a, p: v.string(a, p, True))
-        for name in ('capability', 'aspect', 'statement_hash'): v.field(claim, name, path, v.string)
+        for name in ('capability', 'aspect', 'statement_hash', 'review_hash'): v.field(claim, name, path, v.string)
         if 'evidence' not in claim: v.error(path + '.evidence', 'required field missing')
         else: refs(v, claim['evidence'], path + '.evidence')
     return v.finish()
